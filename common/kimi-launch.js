@@ -8,7 +8,7 @@ const { StringDecoder } = require('string_decoder');
 const POLICY_V1 = 'kimi-material-v1';
 const POLICY = 'kimi-material-v2';
 const MODELS = Object.freeze(['kimi-code/kimi-for-coding', 'kimi-code/k3', 'kimi-code/k3-256k', 'kimi-code/k3.1-pro', 'kimi-code/k3.1-pro-highspeed']);
-const DEFAULT = MODELS[4];
+const DEFAULT = 'kimi-code/k3.1-pro';
 const sha = data => crypto.createHash('sha256').update(data).digest('hex');
 function model(value) { const m = value === undefined ? DEFAULT : value; if (!MODELS.includes(m)) throw Error('Неизвестный разрешённый алиас Kimi: ' + m); return m; }
 // team-v56 А1/А2: запрет write/full_access снят (исполнение задаётся профилем агента), продолжение сеанса включено.
@@ -86,7 +86,7 @@ function args({ model: alias, jobId, inputFile, profileFile, sessionId } = {}) {
 // team-v56 Л1 (ревью Kimi круг 4): хеш реализации исходящих Kimi. Любая правка кода запуска/материала/ревью/MCP/миграции
 // инвалидирует старый артефакт приёмки. Детерминированно и без зависимости от концов строк (CRLF→LF). Используется и
 // привязкой приёмки (members-kimi.acceptanceBinding), и самим сервером при запуске (запись implHash в карточку поручения).
-const IMPL_FILES = Object.freeze(['servers/kimi/index.js', 'common/kimi-launch.js', 'common/kimi-material.js', 'common/kimi-review.js', 'common/kimi-mcp.js', 'common/members-kimi.js', 'common/result-receipt.js']);
+const IMPL_FILES = Object.freeze(['servers/kimi/index.js', 'common/kimi-launch.js', 'common/kimi-material.js', 'common/kimi-review.js', 'common/kimi-mcp.js', 'common/kimi-quota.js', 'common/members-kimi.js', 'common/result-receipt.js']);
 function implementationHash() {
   const root = path.resolve(__dirname, '..');
   return sha(IMPL_FILES.map(rel => rel + '\0' + sha(fs.readFileSync(path.join(root, rel), 'utf8').replace(/\r\n/g, '\n'))).join('\n'));

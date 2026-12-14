@@ -48,6 +48,11 @@ function loadLine(state, jobs) {
   return 'Нагрузка за 5 ч: ' + require('./members').active().filter(m => m.roles.conductor || require('./members').effective(m).roles.receives).map(m => {
     if (m.roles.conductor) return m.title + ' Desktop — ' + (fresh ? c.calls + ' обращений, перечитано ' + (c.reread / 1e6).toFixed(1) + ' млн' : 'нет замера за 5 ч');
     const rows = recent(m.id);
+    if (m.adapter === 'local-http') {
+      const tokens = rows.reduce((total, job) => require('./usage').addTokens(total, job.tokens), null);
+      return m.title + ' — ' + rows.length + ' поручений' + (tokens ? ', токены: вход ' + (tokens.tokens_in ?? '—') +
+        (tokens.tokens_cached === undefined ? '' : ' (из кэша ' + tokens.tokens_cached + ')') + ', выход ' + (tokens.tokens_out ?? '—') : '');
+    }
     return m.title + ' — ' + rows.length + ' поручений' + (m.adapter === 'agy-cli' ? ', ' + (rows.reduce((n, j) => n + (Number(j.usage?.total_tokens) || 0), 0) / 1e6).toFixed(2) + ' млн токенов' : '');
   }).join('; ') + '.' + (fresh && c.reread > 50000000 ? '\nClaude перегружен: отдавайте чтение и ревью помощникам' : '');
 }

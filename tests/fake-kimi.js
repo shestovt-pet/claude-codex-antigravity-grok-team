@@ -83,6 +83,31 @@ async function fake() {
   if (scenario === 'model-error') { process.stdout.write(fs.readFileSync(path.join(__dirname, 'fixtures/kimi/model-error.ndjson'))); process.stderr.write(fs.readFileSync(path.join(__dirname, 'fixtures/kimi/model-error.stderr.txt'))); process.exitCode = 7; return; }
   // team-v60: исчерпан 5-часовой лимит подписки Kimi — провайдерская строка в stderr и код 1 (как у живого kimi.exe).
   if (scenario === 'quota') { emit({ role: 'meta', type: 'system.version', version: '2.5.3' }); process.stderr.write("error: failed to run prompt: provider.api_error: You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.\n"); process.exitCode = 1; return; }
+  if (['wire-quota', 'log-quota', 'wire-rate', 'wire-old-quota'].includes(scenario)) {
+    const jobId = name.slice('most-kimi-task-'.length, -'.md'.length);
+    const wd = scenario === 'wire-quota' ? 'wd_hashed' : 'wd_' + jobId + '_abc';
+    const dir = path.join(process.env.MOST_FAKE_KIMI_HOME, 'sessions', wd, 'session_' + jobId);
+    const log = path.join(dir, 'logs', 'kimi-code.log');
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    const secret = 'Authorization: Bearer fake-secret https://example.invalid/?token=fake-secret';
+    fs.writeFileSync(log, scenario === 'log-quota'
+      ? 'WARN llm request failed statusCode=429 quota_exhausted retryable=false ' + secret + '\nWARN Prompt turn ended with reason: failed'
+      : 'INFO turn ended');
+    if (scenario !== 'log-quota') {
+      const wire = path.join(dir, 'agents', 'main', 'wire.jsonl');
+      fs.mkdirSync(path.dirname(wire), { recursive: true });
+      const exhausted = { code: 'provider.api_error', name: 'APIProviderQuotaExhaustedError', message: secret,
+        details: { statusCode: 429, api_key: 'fake-secret' }, retryable: false };
+      const rate = { code: 'provider.api_error', name: 'APIProviderRateLimitError', details: { statusCode: 429 }, retryable: true };
+      const ended = { type: 'turn.ended', reason: 'failed', error: scenario === 'wire-rate' ? rate : exhausted };
+      const events = scenario === 'wire-old-quota' ? [ended, { type: 'turn.begin' }, { ...ended, error: rate }] : [ended];
+      fs.writeFileSync(wire, events.map(event => JSON.stringify(event)).join('\n') + '\n');
+    }
+    emit({ role: 'meta', type: 'system.version', version: '2.7.2' });
+    process.stderr.write('Prompt turn ended with reason: failed\n' + (scenario === 'wire-quota' ? 'See log: ' + log + '\n' : ''));
+    process.exitCode = 1;
+    return;
+  }
   // Обычный сбой без признаков квоты и код 1 — должен остаться failed с «код 1».
   if (scenario === 'fail-code') { process.stderr.write('error: failed to run prompt: internal error\n'); process.exitCode = 1; return; }
   // team-v61 (п.1): слово «quota» в ТЕКСТЕ ОТВЕТА (parsed.text) при обычном сбое не делает квоту — должно остаться failed.

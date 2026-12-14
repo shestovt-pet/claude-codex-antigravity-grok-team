@@ -17,10 +17,10 @@ function cancelWaiting(c) {
   return true;
 }
 
-function write(file, text) {
+function writeCard(file, card, indent = 2) {
   const tmp = file + '.' + crypto.randomUUID() + '.tmp';
   const fd = fs.openSync(tmp, 'wx');
-  try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { fs.writeFileSync(fd, JSON.stringify(card, null, indent)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   for (let attempt = 0; ; attempt++) {
     try { fs.renameSync(tmp, file); return; }
     catch (e) {
@@ -48,12 +48,12 @@ async function cancelCard(who, adapter, dir, id) {
       // session-reservation продолжения, если была, освобождается — запуск уже не состоится.
       j.launch = 'forbidden';
       if (j.sessionKey) try { require('./job-admission').releaseSession(require('./paths').stateDir, j.sessionKey, j.id); } catch {}
-      write(file, JSON.stringify(j, null, 2));
+      writeCard(file, j);
     } else if (adapter === 'agy-cli') {
       j.provenance = require('./provenance').forJob(j, who);
       j.cancellation = { parent_stop: j.stopUnconfirmed ? 'stop_unconfirmed' : 'unknown', parent_local_status: j.status, delegated_stop: 'unknown' };
-      write(file, JSON.stringify(j, null, 1));
-    } else write(file, JSON.stringify(j, null, 2));
+      writeCard(file, j, 1);
+    } else writeCard(file, j);
     require('./notify').transition(require('./members').names[who] || who, before, j);
     return j;
   } finally { await l.release(); }
@@ -76,4 +76,4 @@ async function cancel(who, id) {
   return cancelCard(who, adapter, dir, id);
 }
 
-module.exports = { WAITING, cancelWaiting, cancel, jobLock };
+module.exports = { WAITING, cancelWaiting, cancel, jobLock, writeCard };

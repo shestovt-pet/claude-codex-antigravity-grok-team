@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const ROLES = ['conductor', 'fallback_conductor', 'voter', 'writer', 'literary', 'receives', 'sends'];
-const ADAPTERS = ['codex-cli', 'agy-cli', 'dsh-headless', 'claude-print', 'kimi-cli'];
+const ADAPTERS = ['codex-cli', 'agy-cli', 'dsh-headless', 'claude-print', 'kimi-cli', 'local-http'];
 const MCP_MASK = /^[a-zA-Z0-9_-]+\/(?:[a-zA-Z0-9_.-]+|\*)$/;
 const fail = message => Object.assign(Error('Реестр участников: ' + message), { code: 'MEMBERS_UNAVAILABLE' });
 function validate(value) {

@@ -8,6 +8,7 @@ function family(model) {
   if (/^(claude|opus|sonnet|haiku)(?:[- .]|$)/i.test(model)) return 'anthropic';
   if (/^(gpt|o[134])(?:[- .]|$)/i.test(model)) return 'openai';
   if (/^grok(?:[- .]|$)/i.test(model)) return 'xai';
+  if (/^qwen|thinkingcap/i.test(model)) return 'qwen';
   return null;
 }
 module.exports = { family };

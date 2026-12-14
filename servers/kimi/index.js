@@ -9,6 +9,7 @@ const { readCard, logFailure, guarded } = require('../../common/cards');
 const { format } = require('../../common/format'), access = require('../../common/access');
 const restartHold = require('../../common/restart-hold'), deadlines = require('../../common/chain-deadline');
 const launch = require('../../common/kimi-launch'), material = require('../../common/kimi-material');
+const kimiQuota = require('../../common/kimi-quota');
 const VERSION = '0.1.0', dir = path.join(stateDir, 'kimi-jobs');
 // team-v60: исчерпание подписочной квоты Kimi (5-часовое окно) — понятное сообщение владельцу вместо невнятного «код 1».
 const QUOTA_MESSAGE = 'Лимит Kimi исчерпан (5-часовое окно подписки); сброс — когда окно закончится. Повторите позже или отдайте проверку другой семье.';
@@ -136,6 +137,7 @@ async function execute(job) {
   if (!execution.ok) throw Error('Поручение уже выполняется.');
   const bundle = path.dirname(file(job.id)); let prepared, child, poll, watching, observed = new Set(), done = false, stderr = '';
   const parser = launch.parser();
+  let logHome, logSince, logOffsets;
   async function finish(code, signal, error) {
     if (done) return; done = true; clearInterval(poll);
     const parsed = parser.finish(code, stderr); let stopped = !child?.pid, stopError;
@@ -143,6 +145,9 @@ async function execute(job) {
       if (watching) await watching;
       if (child?.pid) { const rows = await treeRows(); descendants(rows, child.pid, observed); stopped = !rows.some(p => observed.has(p.pid)); }
     } catch (e) { stopped = false; stopError = e.message; }
+    const provider = stopped && (error || !parsed.ok) ? kimiQuota.fromFailure({
+      stderr, error, id: job.id, session: parsed.session || job.sessionId, home: logHome, since: logSince, offsets: logOffsets,
+    }) : null;
     let check;
     // team-v56 А1: finish выбирает verify (чтение/проверка) или writeCheck (писатель); разрешённые изменения писателя
     // не считаются провалом сверки копий.
@@ -158,6 +163,7 @@ async function execute(job) {
       try { require('../../common/usage').finalize(c, { resultText: parsed.text == null ? undefined : parsed.text }); } catch {}
       if (Number.isFinite(c.chars_out)) c.sessionCharsOut = (c.sessionCharsOut || 0) + c.chars_out;
       c.errorKind = parsed.errorKind || (error ? 'unknown' : null); c.diagnostic = stderr.replace(/[A-Z]:\\[^\r\n]*/gi, '[локальный путь]').slice(-6000);
+      if (provider) c.diagnostic = provider;
       if (parsed.session) c.sessionId = parsed.session;
       // cache-622 (М3): токены Kimi — из журнала сеанса CLI (wire.jsonl, события usage.record последнего хода); поток их не несёт.
       try { const t = require('../../common/usage').kimiTokens(parsed.session || c.sessionId); if (t) c.tokens = t; } catch {}
@@ -192,15 +198,14 @@ async function execute(job) {
         try { require('../../common/kimi-review').evidence({ ...c }); c.voteEligible = true; delete c.voteIneligibleReason; }
         catch (e) { c.voteEligible = false; c.voteIneligibleReason = e.message; }
       }
-      // team-v60/61: исчерпание подписочной квоты Kimi (5-часовое окно) — ТОЛЬКО по диагностике провайдера (stderr/ошибка
-      // запуска) завершившегося с ошибкой поручения; текст ответа (parsed.text) в распознавание не подставляется (п.1).
+      // Признак берём из диагностики провайдера завершившегося с ошибкой поручения: stderr, ошибка запуска или журнал сеанса.
       // Статус и поля — через общий quota.retryPlan (как у Codex/Antigravity): чтение/проверка → waiting_quota
       // (доказанная недоступность по квоте для правил замены проверяющего), писатель → needs_decision с частичным итогом.
-      // К исходному сообщению моста добавляем строку провайдера без ссылок и путей.
-      else if ((error || !parsed.ok) && require('../../common/quota').quotaExhausted([stderr, error].filter(Boolean).join('\n'))) {
-        const q = require('../../common/quota'), provider = q.providerLine(stderr || error);
+      // В карточку попадают только распознанные признаки провайдера.
+      else if (provider) {
+        const q = require('../../common/quota');
         Object.assign(c, q.retryPlan(c, { kind: 'quota', message: provider, resetsAt: null }));
-        c.error = QUOTA_MESSAGE + (provider ? ' (' + provider + ')' : ''); c.errorKind = 'quota';
+        c.error = QUOTA_MESSAGE + ' (' + provider + ')'; c.errorKind = 'quota';
       }
       // team-v56 А1 (таблица Б0): неуспех при подтверждённой остановке. УЖЕ ЗАПУЩЕННЫЙ писатель (есть childPid) →
       // needs_decision с частичным результатом/writeCheck и правом явного продолжения (А2); отказ ДО spawn (нет childPid)
@@ -287,6 +292,8 @@ async function execute(job) {
     if (launch.sha(fs.readFileSync(job.inputFile)) !== job.inputSha256) throw Error('Файл поручения изменился перед запуском.');
     const launchPath = cli.path, current = review.executionEligibility(job, 'kimi', { requireProbe: false });
     if (current.launchRegistryRev !== job.launchRegistryRev || currentBinary() !== launchPath || launch.identity(launchPath).sha256 !== cli.sha256) throw Error('Допуск или бинарник CLI изменился перед запуском.');
+    logHome = require('../../common/usage').kimiHome();
+    logOffsets = kimiQuota.beforeResume(job.sessionId, logHome);
     // team-v56 А2/Б0: перед spawn повторно взять job_start → kimi_queue/all → kimi_job, перечитать commit admission,
     // reservation и статус, проверить отмену/срок/папку; только затем spawn и регистрация PID/launch. Подготовка выполнена
     // ВНЕ этих коротких замков (не держим общий mutex на подготовке); CLI/ответов под замками не ждём.
@@ -302,6 +309,7 @@ async function execute(job) {
           if (deadlines.parentTerminal(c) || deadlines.deadlinePassed(c)) throw Error('Родитель или срок не допускает запуск.');
           const extra = job.mcpPolicy === 'project' ? { [require('../../common/kimi-mcp').TRUST_VAR]: '1' } : {};
           if (job.effort !== undefined) extra.KIMI_MODEL_THINKING_EFFORT = job.effort;
+          logSince = Date.now();
           child = spawn(launchPath, [...(options.prefixArgs || []), ...launch.args({ model: job.model, jobId: job.id, inputFile: job.inputFile, profileFile: job.profileFile, sessionId: job.sessionId })], { cwd: job.executionFolder,
             env: launch.cliEnv({ tempFolder: job.tempFolder, extra }), shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
           observed.add(child.pid); active.set(job.id, { child, job, observed });

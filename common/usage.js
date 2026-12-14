@@ -80,7 +80,7 @@ function addTokens(a, b) {
 function kimiHome(env = process.env) {
   return env.MOST_KIMI_CODE_HOME || require('path').join(env.USERPROFILE || require('os').homedir(), '.kimi-code');
 }
-function kimiWireFile(sessionId, home = kimiHome()) {
+function kimiSessionDir(sessionId, home = kimiHome()) {
   const fs = require('fs'), path = require('path');
   if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/.test(sessionId)) return null;
   let dir = null;
@@ -93,6 +93,11 @@ function kimiWireFile(sessionId, home = kimiHome()) {
   if (!dir) {
     try { const holder = fs.readdirSync(path.join(home, 'sessions')).find(n => fs.existsSync(path.join(home, 'sessions', n, sessionId))); if (holder) dir = path.join(home, 'sessions', holder, sessionId); } catch {}
   }
+  return dir;
+}
+function kimiWireFile(sessionId, home = kimiHome()) {
+  const fs = require('fs'), path = require('path');
+  const dir = kimiSessionDir(sessionId, home);
   if (!dir) return null;
   const file = path.join(dir, 'agents', 'main', 'wire.jsonl');
   return fs.existsSync(file) ? file : null;
@@ -118,4 +123,4 @@ function kimiTokens(sessionId, home) {
 function pick(o, keys) { for (const k of keys) if (Number.isFinite(o[k])) return o[k]; return null; }
 function clean(o) { const r = {}; for (const [k, v] of Object.entries(o)) if (Number.isFinite(v)) r[k] = v; return Object.keys(r).length ? r : null; }
 
-module.exports = { charsIn, finalize, codexTokens, genericTokens, dshTokens, addTokens, kimiHome, kimiWireFile, kimiWireTokens, kimiTokens };
+module.exports = { charsIn, finalize, codexTokens, genericTokens, dshTokens, addTokens, kimiHome, kimiSessionDir, kimiWireFile, kimiWireTokens, kimiTokens };

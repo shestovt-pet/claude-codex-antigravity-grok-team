@@ -12,6 +12,7 @@ async function main(args = process.argv.slice(2)) {
   files.push('team-v18-word.js', 'team-v18-change.js');
   files.push('team-v19-claude-word.js', 'team-v21-paths.js', 'team-v22-full-access.js');
   files.push('kimi-server.js', 'kimi-material.js', 'kimi-votes.js', 'kimi-deploy.js', 'kimi-full.js', 'kimi-probe.js');
+  files.push('qwen-server.js');
   files.push('admission-orphans.js');
   files.push('team-v58-any-chat.js', 'team-v58-chat-origin.js', 'team-v58-status.js', 'team-v58-cleanup.js', 'team-v58-kimi-config.js');
   files.push('team-v59-owner-word.js', 'team-v59-p3.js', 'team-v59-p2.js', 'team-v59-model-choice.js', 'team-v59-late-word.js');

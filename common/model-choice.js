@@ -53,6 +53,7 @@ const CODEX_ASTRA = 'gpt-6.2-astra';
 const DEEPSEEK_FLASH = 'deepseek-flash';
 const DEEPSEEK_PRO = 'deepseek-v4-pro';
 const KIMI_MODEL = require('./kimi-launch').DEFAULT;
+const QWEN_MODEL = 'thinkingcap-qwen4';
 // cache-622 (М4): Claude-исполнитель — псевдоним модели Claude Code CLI (--model sonnet). null — без флага (модель аккаунта).
 const CLAUDE_FAST = 'sonnet';
 
@@ -114,6 +115,7 @@ const TABLE = {
     write:       { model: KIMI_MODEL, effort: 'high' },
     run:         { model: KIMI_MODEL, effort: 'high' },
   },
+  qwen: Object.fromEntries(CLASSES.map(cls => [cls, { model: QWEN_MODEL }])),
 };
 
 // team-v63 (п.3): прямой уровень модели по поручению. Параметр *_send `level`: fast | normal | strong — задаёт уровень, не
@@ -145,6 +147,11 @@ const LEVELS = {
     normal: { model: KIMI_MODEL, effort: 'high' },
     strong: { model: KIMI_MODEL, effort: 'max' },
   },
+  qwen: {
+    fast: { model: QWEN_MODEL },
+    normal: { model: QWEN_MODEL },
+    strong: { model: QWEN_MODEL },
+  },
 };
 const LEVEL_NAMES = ['fast', 'normal', 'strong'];
 function levelOf(a) { return LEVEL_NAMES.includes(a.level) ? a.level : null; }
@@ -173,7 +180,7 @@ function classify(participant, a = {}) {
   const task = String(a.task || a.poruchenie || '').trim();
   const hasMaterial = !!(a.text || a.file || a.fayl || (Array.isArray(a.material) && a.material.length) ||
     (Array.isArray(a.opora) && a.opora.length) || (Array.isArray(a.refs) && a.refs.length) || a.continue_id ||
-    (['codex', 'kimi'].includes(participant) && Array.isArray(a.files) && a.files.length));
+    (['codex', 'kimi', 'qwen'].includes(participant) && Array.isArray(a.files) && a.files.length));
   const high = isHigh(a);
   if (participant === 'codex' && full && PROGRAM_RUN.test(task)) return 'run';
   if (a.write === true) return 'write';

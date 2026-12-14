@@ -56,7 +56,7 @@ T('п.б: Antigravity ревью кода/дифа → neon-low с откато�
   assert.equal(mc.choose('antigravity', { poruchenie: 'напиши сцену', role: 'текст' }).model, 'gemini-4-argon-high');
   // прочие участники: ревью кода без изменений
   assert.equal(mc.choose('deepseek', { task: 'проверь метод', role: 'проверка' }).model, 'deepseek-flash');
-  assert.equal(mc.choose('kimi', { task: 'проверь diff', role: 'проверка' }).model, 'kimi-code/k3.1-pro-highspeed');
+  assert.equal(mc.choose('kimi', { task: 'проверь diff', role: 'проверка' }).model, 'kimi-code/k3.1-pro');
 });
 
 // ───────── п.а mode=text без folder: служебная папка при ЛЮБОЙ роли ─────────

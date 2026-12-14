@@ -141,7 +141,7 @@ const tests = [
     const r = await c.callTool({ name: 'kimi_result', arguments: { id: j.id } }); assert.match(h.text(r), /Число: 42/); assert.match(h.text(r), /Обнаружение, не запрет/);
   }],
   ['явный -m и effort в среде CLI для каждой роли и уровня', async () => {
-    const expectedModel = 'kimi-code/k3.1-pro-highspeed';
+    const expectedModel = 'kimi-code/k3.1-pro';
     async function check(args, effort, model = expectedModel) {
       const j = await send('FAKE:success', args);
       assert.equal(j.status, 'done', j.error);
@@ -162,6 +162,37 @@ const tests = [
     await check({ role: 'совет', level: 'fast', effort: 'high' }, 'high');
     await check({ role: 'совет', level: 'normal', effort: 'max' }, 'max');
     await check({ role: 'совет', model: 'kimi-code/k3', effort: 'max' }, 'max', 'kimi-code/k3');
+    await check({ role: 'совет', model: 'kimi-code/k3.1-pro-highspeed' }, 'low', 'kimi-code/k3.1-pro-highspeed');
+  }],
+  ['Kimi 2.7.2: квота из wire и журнала сеанса, без секретов и без ложного срабатывания на 429', async () => {
+    const home = path.join(f.root, 'kimi-home-quota');
+    await c.close();
+    c = await h.client(f, 'claude', { MOST_KIMI_CODE_HOME: home, MOST_FAKE_KIMI_HOME: home });
+    for (const [scenario, evidence] of [['wire-quota', 'APIProviderQuotaExhaustedError'], ['log-quota', 'quota_exhausted']]) {
+      const j = await send('FAKE:' + scenario, { role: 'проверка', force: true });
+      try {
+        const provider = 'provider.api_error: ' + evidence + ' (HTTP 429)';
+        assert.equal(j.status, 'waiting_quota', j.error);
+        assert.equal(j.errorKind, 'quota');
+        assert.equal(j.retryKind, 'quota');
+        assert(Date.parse(j.nextAttemptAt) > Date.parse(j.lastQuotaAt));
+        assert.equal(j.diagnostic, provider);
+        assert(j.error.includes(provider));
+        const r = await c.callTool({ name: 'kimi_result', arguments: { id: j.id } });
+        assert(h.text(r).includes(provider));
+        assert.doesNotMatch(JSON.stringify(j) + h.text(r), /fake-secret|Bearer|See log|kimi-code\.log/i);
+        const paused = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'Другой вопрос' } });
+        assert.match(h.text(paused), /Лимит Kimi исчерпан/);
+      } finally {
+        await c.callTool({ name: 'kimi_cancel', arguments: { id: j.id } });
+      }
+    }
+    for (const scenario of ['wire-rate', 'wire-old-quota']) {
+      const j = await send('FAKE:' + scenario, { role: 'проверка', force: true });
+      assert.equal(j.status, 'failed', j.error);
+      assert.equal(j.retryKind, undefined);
+    }
+    await c.close(); c = await h.client(f);
   }],
   ['ошибки, поздний отказ и нарушение копии не становятся голосом', async () => {
     for (const scenario of ['empty', 'broken', 'exit', 'model-error', 'change']) { const j = await send('FAKE:' + scenario); assert.equal(j.status, 'failed', JSON.stringify(j)); assert.equal(j.voteEligible, false); }

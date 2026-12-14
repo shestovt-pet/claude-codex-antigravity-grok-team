@@ -15,7 +15,7 @@ T('простой вопрос каждому участнику → дешёв�
   assert.deepEqual(pick(mc.choose('antigravity', { ...q, rezhim: 'tekst' })), { class: 'simple', model: 'gemini-4-hydrogen-low', effort: null });
   assert.deepEqual(pick(mc.choose('codex', q)), { class: 'simple', model: 'gpt-6.2-sol', effort: 'low' });
   assert.deepEqual(pick(mc.choose('deepseek', { ...q, role: 'совет' })), { class: 'simple', model: 'deepseek-flash', effort: null });
-  assert.deepEqual(pick(mc.choose('kimi', { ...q, role: 'совет' })), { class: 'simple', model: 'kimi-code/k3.1-pro-highspeed', effort: 'low' });
+  assert.deepEqual(pick(mc.choose('kimi', { ...q, role: 'совет' })), { class: 'simple', model: 'kimi-code/k3.1-pro', effort: 'low' });
 });
 
 // (2) Проверка/голос → по таблице (обычный этап). Высокий этап НЕ-кода поднимает Antigravity до hydrogen-high.
