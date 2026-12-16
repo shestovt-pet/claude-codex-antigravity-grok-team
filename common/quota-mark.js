@@ -17,7 +17,11 @@ function balanceWindowMs() { const v = Number(process.env.MOST_BALANCE_WINDOW_MS
 // failed — попытки исчерпаны/окно кончилось (тогда и пробуем по-настоящему), needs_decision — писатель на решении. Так
 // отметка не «залипает» и не блокирует новые поручения после того, как окно кончилось или карточка разрешилась.
 function activeMark(j) {
-  return !j.archived && j.status === 'waiting_quota';
+  return !j.archived && (j.status === 'waiting_quota' || j.routeFailure?.kind === 'quota' ||
+    j.routeId && j.lastQuotaAt && j.retryKind === 'quota' && j.status === 'needs_decision');
+}
+function resetOf(j) {
+  return j.routeFailure?.reset || (j.knownReset === true ? j.nextAttemptAt : j.knownReset) || null;
 }
 // quota-622: отметка «на счёте нет денег» — карточка с quotaReason 'balance' (новый адаптер DeepSeek) или прежняя упавшая
 // карточка, в ошибке которой — диагностика баланса (ACCOUNT_QUOTA / Insufficient Balance; карточки до этой правки).
@@ -25,23 +29,23 @@ function activeMark(j) {
 function balanceMark(j) {
   if (j.archived || j.status === 'cancelled' || j.status === 'done') return null;
   const legacy = j.status === 'failed' && !j.quotaReason && require('./quota').balanceExhausted(j.error);
-  if (j.quotaReason !== 'balance' && !legacy) return null;
+  if (j.quotaReason !== 'balance' && j.routeFailure?.kind !== 'no_money' && !legacy) return null;
   const t = Date.parse(j.lastQuotaAt || j.finishedAt || '');
   return Number.isFinite(t) ? t : null;
 }
 // Последняя действующая отметка исчерпания и был ли после неё успех. jobs — карточки участника (team-store.list(...).jobs).
 // kind: 'quota' (окно лимита) или 'balance' (на счёте нет денег) — по самой поздней отметке.
 function latest(jobs = []) {
-  let at = null, kind = null, successAt = null;
+  let at = null, kind = null, successAt = null, reset = null;
   for (const j of jobs) {
     const q = Date.parse(j.lastQuotaAt || '');
-    if (activeMark(j) && Number.isFinite(q) && q > (at || 0)) { at = q; kind = 'quota'; }
+    if (activeMark(j) && Number.isFinite(q) && q > (at || 0)) { at = q; kind = 'quota'; reset = resetOf(j); }
     const b = balanceMark(j);
-    if (b && b >= (at || 0)) { at = b; kind = 'balance'; }
+    if (b && b >= (at || 0)) { at = b; kind = 'balance'; reset = null; }
     const ok = j.status === 'done' && Number.isFinite(Date.parse(j.finishedAt || ''));
     if (ok) successAt = Math.max(successAt || 0, Date.parse(j.finishedAt));
   }
-  return { at: at ? new Date(at).toISOString() : null, kind, laterSuccess: !!(at && successAt && successAt >= at) };
+  return { at: at ? new Date(at).toISOString() : null, kind, reset, laterSuccess: !!(at && successAt && successAt >= at) };
 }
 
 // Действует ли отметка сейчас. Возвращает { blocked, at, kind, sinceMin }.
@@ -50,7 +54,9 @@ function blocked(jobs = [], { windowMs, now = Date.now() } = {}) {
   if (!l.at || l.laterSuccess) return { blocked: false, at: l.at, kind: l.kind };
   const win = windowMs ?? (l.kind === 'balance' ? balanceWindowMs() : WINDOW_MS);
   const since = now - Date.parse(l.at);
-  return { blocked: since >= 0 && since < win, at: l.at, kind: l.kind, sinceMin: Math.floor(since / 60000) };
+  const reset = Date.parse(l.reset);
+  return { blocked: since >= 0 && (Number.isFinite(reset) ? now < reset : since < win),
+    at: l.at, kind: l.kind, reset: l.reset, sinceMin: Math.floor(since / 60000) };
 }
 
 // Текст отказа по действующей отметке (для *_send без force). kind 'balance' — «на счёте нет денег».
@@ -69,4 +75,4 @@ function statusText(jobs = []) {
   return b.kind === 'balance' ? 'на счёте нет денег (отметка ' + when + ', снимется первым успешным ответом после пополнения)' : 'лимит исчерпан (отметка ' + when + ')';
 }
 
-module.exports = { latest, blocked, refusalText, statusText, balanceMark, WINDOW_MS, BALANCE_WINDOW_MS };
+module.exports = { latest, blocked, refusalText, statusText, balanceMark, resetOf, WINDOW_MS, BALANCE_WINDOW_MS };

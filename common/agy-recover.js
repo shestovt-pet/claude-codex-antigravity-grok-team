@@ -15,6 +15,7 @@ function committedMeta(dir) {
 function recoveredFields(meta, cur, note) {
   return { status: 'done', resultHash: meta.hash, words: meta.words, warnings: meta.warnings || [], problems: [],
     finishedAt: meta.finishedAt, durationSec: meta.durationSec, usage: meta.usage || null,
+    ...require('./provenance').recoveredModel(meta),
     provenance: meta.provenance || require('./provenance').forJob(cur, 'antigravity'), draftStatus: 'not_attempted', recovered: note };
 }
 module.exports = { committedMeta, recoveredFields, sha };

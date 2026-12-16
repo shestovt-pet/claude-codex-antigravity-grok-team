@@ -76,7 +76,12 @@ function retryPlan(job, failure) {
     error: failure.message,
     ...(quota ? { lastQuotaAt: new Date().toISOString() } : {}),
   };
-  if (job.write) return { ...base, status: 'needs_decision', finishedAt: new Date().toISOString() };
+  if (quota && job.routeId) {
+    const reset = resetTime(failure.resetsAt);
+    return { ...base, status: 'failed', nextAttemptAt: null, routeFailure: require('./route-failure').make('quota', undefined, reset),
+      errorKind: 'quota', finishedAt: new Date().toISOString() };
+  }
+    if (job.write) return { ...base, status: 'needs_decision', finishedAt: new Date().toISOString() };
   if (!(quota && base.knownReset) && count >= (quota ? 12 : 3))
     return {
       ...base,

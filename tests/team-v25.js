@@ -77,7 +77,7 @@ function junction(link, target) {
 function internals() {
   const Module = require('module'), file = path.join(RELEASE, 'servers/codex/index.js');
   const m = new Module(file, module); m.filename = file; m.paths = [...Module._nodeModulePaths(path.dirname(file)), path.join(ROOT, 'node_modules')];
-  const source = fs.readFileSync(file, 'utf8'), end = source.lastIndexOf('\n(async () => {');
+  const source = fs.readFileSync(file, 'utf8'), end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {'));
   assert(end > 0);
   m._compile(source.slice(0, end) + '\nmodule.exports = { fullAccessAllowed, fullAccessRefusal, sandboxMode, execute, send, queue, save, load, view, active, ownChatJob };', file);
   return m.exports;
@@ -138,11 +138,11 @@ test('О2: запись, замок папки, needs_decision, перезапу
     finally { held.release(); }
     await until(() => card(j.id).status === 'done', 'запись');
     assert(fs.existsSync(path.join(PROJECT, 'result.txt'))); assert.equal(mode(logs()[0]), 'workspace-write');
-    const failed = await send(guest, { write: true, task: 'QUOTA' });
-    await until(() => card(failed.id).status === 'needs_decision', 'сбой записи'); assert.equal(logs().length, 2);
+    const failed = await send(guest, { write: true, task: 'QUOTA', reroute: false });
+    await until(() => card(failed.id).status === 'failed', 'сбой записи'); assert.equal(logs().length, 2);
     await main.close(); main = await mcp(); await sleep(600);
-    assert.equal(logs().length, 2); assert.equal(card(failed.id).status, 'needs_decision');
-    const next = await send(guest, { write: true, continue_id: failed.id, task: 'Продолжи' });
+    assert.equal(logs().length, 2); assert.equal(card(failed.id).status, 'failed'); assert.equal(card(failed.id).routeFailure.kind, 'quota');
+    const next = await send(guest, { write: true, continue_id: failed.id, task: 'Продолжи', force: true });
     await until(() => card(next.id).status === 'done', 'явное продолжение'); assert(logs().at(-1).args.includes('resume'));
   } finally { if (main) await main.close(); await guest.close(); }
 });
@@ -455,7 +455,7 @@ test('О11: правила согласованы и доставляются; �
   const common = fs.readFileSync(path.join(ROOT, 'rules/common.md'), 'utf8');
   assert(!common.includes('себя никто не получает')); assert(!common.includes('Codex на запись и перенос Antigravity — нельзя'));
   // team-v58: решение по needs_decision Codex-write принимает чат любого участника (не только Codex).
-  assert(common.includes('решает чат любого участника связки'));
+  assert(common.includes('При `reroute=false` отказ выбранного участника сразу возвращается вызывающему'));
   for (const gone of ['глубина до 2', 'в цепочке до 6', 'дочернее не шире родителя', 'Поручение-сеанс не отменяет поручений']) assert(!common.includes(gone), 'common: снятая фраза осталась: ' + gone);
   // team-v48e (ревью п.6): доставляемые тексты не содержат снятых фраз (полный доступ — любой участник; роль «проверка» допускается; team_work-изменение открыто).
   for (const gone of ['кроме роли «проверка»', 'изменение team_work', 'только по поручению Claude', 'не изменяй файлы связки'])

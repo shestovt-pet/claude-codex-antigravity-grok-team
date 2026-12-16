@@ -27,7 +27,7 @@ const DAY = 86400000;
 const LAUNCH_WINDOW = 10 * 60000;
 const RUNNING_LIKE = ['running', 'applying', 'cancelling', 'cancel_requested', 'delivery_unclear', 'stop_unconfirmed'];
 const QUEUE = ['queued', 'waiting_quota'];
-const TERMINAL = ['done', 'applied', 'failed', 'cancelled', 'stop_confirmed', 'lost'];
+const TERMINAL = ['done', 'applied', 'failed', 'cancelled', 'stop_confirmed', 'lost', 'rerouted'];
 // Согласованный список незавершённых статусов, которые уборка закрывает сама. migration_conflict сюда НЕ входит.
 const CLOSABLE = [...RUNNING_LIKE, 'needs_decision'];
 const UNFINISHED = [...RUNNING_LIKE, ...QUEUE, 'needs_decision', 'migration_conflict'];
@@ -515,5 +515,5 @@ function incompleteLine(incomplete) {
 function line(r) { return r.who + ' — папка ' + r.folder + ', идёт ' + r.duration + ', отправил ' + r.from; }
 
 module.exports = { load, readLocks, readCards, pidsOf, assess, assessJob, survey, finalize, finalizeAsync, schedule, liveForGate, gateFrom, line, incompleteLine,
-  tableFrom, tableSync, tableAsync, parsePs, fromPs, pidState, memberStores, context, contextAsync, requestContext, childPids, ownerPids, cardPids, storeOf, cardLockKind,
+  tableFrom, tableSync, tableAsync, parsePs, fromPs, pidState, boundOf, memberStores, context, contextAsync, requestContext, childPids, ownerPids, cardPids, storeOf, cardLockKind,
   DAY, LAUNCH_WINDOW, LABEL, UNFINISHED, TERMINAL, QUEUE, CLOSABLE, INCOMPLETE_LINE };

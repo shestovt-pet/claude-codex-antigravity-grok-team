@@ -1,18 +1,40 @@
 'use strict';
-const fs = require('fs');
+const fs = require('fs'), path = require('path');
+const { performance } = require('perf_hooks');
+const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
+
+function hasCardDirectory(file) {
+  try { return fs.statSync(path.dirname(file), { throwIfNoEntry: false })?.isDirectory() === true; }
+  catch { return false; }
+}
+
+function readJobCard(file, bundle = file) {
+  // У старых поручений карточка может лежать рядом с папкой комплекта.
+  const source = file !== bundle && hasCardDirectory(bundle) && !fs.existsSync(file) ? bundle : file;
+  return readCard(source, { retryMissingBundle: true });
+}
 
 // Частичный JSON тоже может быть следствием одновременной записи карточки.
-function readCard(file) {
-  for (let attempt = 0; ; attempt++) {
+function readCard(file, { retryMissingBundle = false, retryTransient = true } = {}) {
+  let attempt = 0, missingDeadline;
+  for (;;) {
     try {
       return JSON.parse(fs.readFileSync(file, 'utf8'));
     } catch (error) {
+      if (retryMissingBundle && error.code === 'ENOENT' && path.basename(file) === 'card.json' && hasCardDirectory(file)) {
+        missingDeadline ??= performance.now() + 2000;
+        const remaining = missingDeadline - performance.now();
+        if (remaining > 0) {
+          Atomics.wait(waitBuffer, 0, 0, Math.min(50, remaining));
+          continue;
+        }
+      }
       const retryable = ['EBUSY', 'EPERM', 'EACCES'].includes(error.code) || error instanceof SyntaxError;
-      if (!retryable || attempt >= 8) {
+      if (!retryTransient || !retryable || attempt >= 8) {
         logFailure(error);
         throw error;
       }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * (attempt + 1));
+      Atomics.wait(waitBuffer, 0, 0, 50 * ++attempt);
     }
   }
 }
@@ -34,4 +56,4 @@ function guarded(fn) {
   };
 }
 
-module.exports = { readCard, logFailure, guarded };
+module.exports = { readCard, readJobCard, hasCardDirectory, logFailure, guarded };

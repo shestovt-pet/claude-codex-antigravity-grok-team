@@ -35,6 +35,7 @@ async function notify(title, text, state = require('./paths').stateDir) {
 }
 function transition(who, before, job) {
   if (require('./access').guest()) return;
+  if (job.routeId && (job.retryKind === 'quota' || job.routeFailure || ['quota', 'balance'].includes(job.errorKind))) return;
   const work = job.workName || (typeof job.work === 'string' ? job.work : '');
   if (before?.status !== job.status) {
     if (job.status === 'waiting_quota') void notify(who + ' ждёт квоту', `Поручение ${job.id} (работа ${work || 'не указана'}) продолжится само в ${job.nextAttemptAt}. Вам ничего делать не нужно.`);

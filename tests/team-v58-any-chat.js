@@ -20,7 +20,7 @@ function withEnv(env, fn) {
 }
 
 // Полный набор дирижёра на сервере team (все девять инструментов).
-const TEAM_FULL = ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario'];
+const TEAM_FULL = ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario', 'team_send', 'team_result', 'team_cancel'];
 // Участники-чаты по полному реестру (включая участника на паузе).
 const CHAT_CLIENTS = members.all().filter(m => m.state !== 'removed').map(m => m.id);
 

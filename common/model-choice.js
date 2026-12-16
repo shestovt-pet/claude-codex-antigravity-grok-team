@@ -8,8 +8,8 @@
 // Здесь — единая таблица «участник × класс задачи → модель и уровень». Значения взяты из ДЕЙСТВУЮЩИХ правил клона
 // (rules/claude.md, rules/brief.md) и замера docs/model-bench-2026-11.md; моделей не выдумываем. Класс задачи определяет
 // САМ мост по признакам поручения (роль, режим Antigravity, запись/полный доступ, размер материала, «простой вопрос»).
-// Вызывающий класс не называет. Если вызывающий назвал model и/или effort — таблица НЕ применяется (слово вызывающего и
-// владельца сильнее таблицы). Эскалация (подъём по правилам) здесь НЕ делается — только начальный выбор (task4 п.4).
+// Явное назначение model или effort заменяет соответствующее поле строки. Для высокого этапа и голоса
+// по изменению связки fast/normal не понижают строку review_high.
 
 // Короткий вопрос считается «простым» (самая дешёвая/быстрая конфигурация участника), если в нём нет материала и записи.
 const SIMPLE_TASK_CHARS = 200;
@@ -48,10 +48,8 @@ function codeReview(a = {}) {
 //  run         — запуск названных программ (full_access без суждения) → дешёвый уровень.
 const CLASSES = ['simple', 'read', 'advice', 'review', 'review_high', 'review_code', 'text', 'write', 'run'];
 
-const CODEX_SOL = 'gpt-6.2-sol';
-const CODEX_ASTRA = 'gpt-6.2-astra';
+const CODEX_ASTRA = 'gpt-6.3-astra';
 const DEEPSEEK_FLASH = 'deepseek-flash';
-const DEEPSEEK_PRO = 'deepseek-v4-pro';
 const KIMI_MODEL = require('./kimi-launch').DEFAULT;
 const QWEN_MODEL = 'thinkingcap-qwen4';
 // cache-622 (М4): Claude-исполнитель — псевдоним модели Claude Code CLI (--model sonnet). null — без флага (модель аккаунта).
@@ -70,26 +68,26 @@ const TABLE = {
     // моделей аккаунта на момент выбора — прежний выбор hydrogen-high (fallback), без отказа. Для прочих участников класс кода
     // отдельно выделен только у Codex.
     review_code: { model: 'gemini-4-neon-low', fallback: 'gemini-4-hydrogen-high' },
-    text:        { model: 'gemini-4-argon-high' },     // rules/brief: текст и стиль — argon-high (слепое сравнение пользователя 14.11.2026)
+    text:        { model: 'gemini-4-neon-high' },      // временная замена Argon, убран Google 30.11.2026; решение владельца ожидается
     write:       { model: 'gemini-4-hydrogen-high' },  // правка содержимого — сильнее обычного чтения
     run:         { model: 'gemini-4-hydrogen-low' },
   },
   codex: {
-    simple:      { model: CODEX_SOL, effort: 'low' },
-    read:        { model: CODEX_SOL, effort: 'high' },
-    review:      { model: CODEX_SOL, effort: 'high' },
-    review_code: { model: CODEX_SOL, effort: 'high' },
+    simple:      { model: CODEX_ASTRA, effort: 'low' },
+    read:        { model: CODEX_ASTRA, effort: 'high' },
+    review:      { model: CODEX_ASTRA, effort: 'high' },
+    review_code: { model: CODEX_ASTRA, effort: 'high' },
     review_high: { model: CODEX_ASTRA, effort: 'high' },
-    text:        { model: CODEX_SOL, effort: 'high' },
-    write:       { model: CODEX_SOL, effort: 'high' },
-    run:         { model: CODEX_SOL, effort: 'medium' },
+    text:        { model: CODEX_ASTRA, effort: 'high' },
+    write:       { model: CODEX_ASTRA, effort: 'high' },
+    run:         { model: CODEX_ASTRA, effort: 'medium' },
   },
   // Профиль DeepSeek задаёт права, а модель по умолчанию одинакова для всех профилей.
   deepseek: {
     simple:      { model: DEEPSEEK_FLASH },
     read:        { model: DEEPSEEK_FLASH },
     review:      { model: DEEPSEEK_FLASH },
-    review_high: { model: DEEPSEEK_PRO },   // cache-622: проверка высокого уровня и голос по изменению связки — v4-pro
+    review_high: { model: DEEPSEEK_FLASH },
     text:        { model: DEEPSEEK_FLASH },
     write:       { model: DEEPSEEK_FLASH },
     run:         { model: DEEPSEEK_FLASH },
@@ -121,10 +119,20 @@ const TABLE = {
 // team-v63 (п.3): прямой уровень модели по поручению. Параметр *_send `level`: fast | normal | strong — задаёт уровень, не
 // меняя роль и права. Таблица «участник × уровень → модель и уровень» рядом с классами. Без `level` поведение прежнее;
 // явная модель или уровень рассуждения могут переопределить выбор на стороне адаптера.
+const READ_ORDER = ['qwen', 'deepseek', 'kimi', 'antigravity', 'claude', 'codex'];
+const REVIEW_ORDER = ['deepseek', 'kimi', 'antigravity', 'claude', 'codex'];
+const WRITE_ORDER = ['codex', 'claude', 'deepseek', 'kimi'];
+const ROUTES = {
+  simple: READ_ORDER, read: READ_ORDER,
+  advice: REVIEW_ORDER, review: REVIEW_ORDER, review_high: REVIEW_ORDER, review_code: REVIEW_ORDER,
+  text: ['antigravity', 'claude', 'kimi', 'deepseek', 'codex'],
+  write: WRITE_ORDER, run: WRITE_ORDER,
+};
+
 const LEVELS = {
   codex: {
-    fast: { model: CODEX_SOL, effort: 'medium' },
-    normal: { model: CODEX_SOL, effort: 'high' },
+    fast: { model: CODEX_ASTRA, effort: 'medium' },
+    normal: { model: CODEX_ASTRA, effort: 'high' },
     strong: { model: CODEX_ASTRA, effort: 'high' },
   },
   antigravity: { // уровень вшит в id модели
@@ -135,7 +143,7 @@ const LEVELS = {
   deepseek: {
     fast: { model: DEEPSEEK_FLASH },
     normal: { model: DEEPSEEK_FLASH },
-    strong: { model: DEEPSEEK_PRO },
+    strong: { model: DEEPSEEK_FLASH },
   },
   claude: {
     fast: { model: CLAUDE_FAST },
@@ -159,10 +167,10 @@ function levelOf(a) { return LEVEL_NAMES.includes(a.level) ? a.level : null; }
 // Признак команды запуска в полном доступе. Упоминание кода в том же поручении выбор не меняет.
 const PROGRAM_RUN = /(?:^|[.!?;:\r\n]|\s(?:затем|потом|и|then|and)\s+)\s*(?:запусти(?:те|ть)?|прогони(?:те)?|собери(?:те)?(?=\s+(?:выпуск|релиз|проект))|выполни(?:те|ть)?(?=\s+(?:команд[уы]|скрипт|сценарий|программу|тесты|[`"«]|(?:npm|node|git|py|python|pwsh|powershell)(?:\s|$)|\w+(?:\.exe|\.cmd|\.ps1)))|run|execute)(?=$|[^\p{L}\p{N}_])/iu;
 
-// Высокий риск/этап: уровень работы «высокий», или кандидат изменения связки (replaces/replacementEvidence). Прямой уровень
+// Высокий риск: уровень этапа «высокий» или кандидат изменения связки (replaces/replacementEvidence). Прямой уровень
 // модели (fast/normal/strong) сюда НЕ попадает — он не про риск этапа (значения не пересекаются с «высокий»).
 function isHigh(a) {
-  const lvl = a.workLevel || a.stageLevel || (a.level !== undefined && !LEVEL_NAMES.includes(a.level) ? a.level : null);
+  const lvl = a.stageLevel || a.level;
   if (lvl === 'высокий') return true;
   if (a.replaces || a.replacementEvidence) return true;
   return false;
@@ -180,14 +188,18 @@ function classify(participant, a = {}) {
   const task = String(a.task || a.poruchenie || '').trim();
   const hasMaterial = !!(a.text || a.file || a.fayl || (Array.isArray(a.material) && a.material.length) ||
     (Array.isArray(a.opora) && a.opora.length) || (Array.isArray(a.refs) && a.refs.length) || a.continue_id ||
-    (['codex', 'kimi', 'qwen'].includes(participant) && Array.isArray(a.files) && a.files.length));
+    (Array.isArray(a.files) && a.files.length));
   const high = isHigh(a);
-  if (participant === 'codex' && full && PROGRAM_RUN.test(task)) return 'run';
-  if (a.write === true) return 'write';
+  const textMode = mode === 'tekst' || mode === 'text';
+  const simple = task.length > 0 && task.length <= SIMPLE_TASK_CHARS && !hasMaterial && !high && !codeRequest(task);
+  if (participant === 'antigravity' && role !== 'проверка' &&
+      (role === 'текст' || textMode && !simple && role !== 'совет' ||
+       (mode === 'pravka' || mode === 'edit') && !CODE_FILE.test(String(a.file || a.fayl || '')))) return 'text';
+  if (a.write === true && (!full || !PROGRAM_RUN.test(task) || codeRequest(task))) return 'write';
   if (full) return 'run';
   // Явная роль сильнее эвристики «простого вопроса»: литературный текст/стиль — всегда text, проверка/голос — review.
   if (role === 'текст') return 'text';
-  if (role === 'проверка' || mode === 'zamechaniya') {
+  if (role === 'проверка' || mode === 'zamechaniya' || mode === 'review') {
     if (participant === 'codex') {
       // changeReview заполняет сервер по карточке team_change. Для старых вызовов распознаём метку и хеш в тексте.
       if (high || changeVote(a, task)) return 'review_high';
@@ -197,55 +209,89 @@ function classify(participant, a = {}) {
     // cache-622 (уровни, слово владельца 23.11.2026): у Kimi и DeepSeek review_high — только проверка высокого уровня (этап
     // «высокий», кандидат замены) и голос по изменению связки (карточка team_change или метка #xxxxxxxx с хешем в задаче),
     // как у Codex. Ревью кода у них — обычная проверка (review), а не review_high: иначе любая проверка .js уходила бы на
-    // max/v4-pro. У Antigravity прежнее правило (код → review_high → review_code).
+    // max у Kimi. У Antigravity прежнее правило (код → review_high → review_code).
     if (participant === 'kimi' || participant === 'deepseek') return (high || changeVote(a, task)) ? 'review_high' : 'review';
     return (high || codeReview(a)) ? 'review_high' : 'review';
   }
   // team-v59 (DeepSeek №1): режим pravka у Antigravity — правка СОДЕРЖИМОГО файла; это запись, сильная конфигурация (write),
   // а не дешёвое чтение. Без этой ветки правка с файлом проваливалась в hasMaterial→'read' (hydrogen-low), строка write была
   // недостижима. Явная роль «текст»/«проверка» выше по приоритету (литературная правка/голос сохраняют свой класс).
-  if (mode === 'pravka') return 'write';
-  if (participant === 'kimi' && /^(?:посоветуй|дай совет|порекомендуй|предложи|разбери)(?:[\s,.!?]|$)/i.test(task)) return 'advice';
-  // Простой короткий вопрос без материала и без явной роли — дешёвая конфигурация, ДАЖЕ в режиме text у Antigravity
-  // (иначе «2+2» без файла в режиме text ушёл бы на argon — именно это и жаловался владелец).
-  if (task.length > 0 && task.length <= SIMPLE_TASK_CHARS && !hasMaterial && !high && !codeRequest(task)) return 'simple';
-  if (mode === 'tekst') return 'text';                         // режим text Antigravity с содержательным заданием — литературный текст
+  // Слова в совете не запрашивают запись. Роль, подставленная для служебной папки, не была указана вызывающим.
+  if (mode === 'pravka' || mode === 'edit' || (role !== 'совет' || a.implicitAdvice) && codeRequest(task)) return 'write';
+  if (participant === 'kimi' && (role === 'совет' && !hasMaterial ||
+      /^(?:посоветуй|дай совет|порекомендуй|предложи|разбери)(?:[\s,.!?]|$)/i.test(task))) return 'advice';
+  // Короткий вопрос без материала и явного назначения — дешёвая конфигурация.
+  if (simple) return 'simple';
   if (participant === 'kimi') return hasMaterial ? 'read' : 'advice';
   if (hasMaterial) return high ? 'review_high' : 'read';
   return high ? 'review_high' : 'review';
 }
 
-// Выбор моста. Если вызывающий назвал model и/или effort — named=true, таблица не применяется. Возвращает выбранную строку
-// и класс; применение к аргументам — у сервера (model/effort подставляются только когда named=false).
+// Каждое явно заданное поле перекрывает только свою часть выбранной строки.
 function choose(participant, a = {}) {
-  const named = a.model !== undefined && a.model !== null || a.effort !== undefined && a.effort !== null;
-  const lvl = levelOf(a);
-  // team-v63 (п.3): прямой уровень сильнее класса, но слабее явной model/effort.
-  if (!named && lvl) {
-    const row = (LEVELS[participant] || {})[lvl] || {};
-    return { participant, class: 'уровень ' + lvl, level: lvl, byLevel: true, model: row.model ?? null, effort: row.effort ?? null, named };
-  }
   let cls = classify(participant, a);
-  let row = (TABLE[participant] || {})[cls] || (TABLE[participant] || {}).review || {};
-  // team-v63 (п.б): у Antigravity ревью КОДА/дифа (review_high, полученный из-за code-файла/код-темы) — neon-low, а не
-  // hydrogen-high. Срабатывает только когда класс уже review_high И поручение — ревью кода; нелитературный высокий этап без
-  // кода остаётся hydrogen-high. Прочие участники не затронуты (у них отдельного класса кода нет).
-  if (participant === 'antigravity' && cls === 'review_high' && codeReview(a) && TABLE.antigravity.review_code) {
-    cls = 'review_code';
-    row = TABLE.antigravity.review_code;
+  const named = a.model != null || a.effort != null;
+  const lvl = levelOf(a), table = TABLE[participant] || {};
+  const review = ['review', 'review_high', 'review_code'].includes(cls);
+  const vote = review && changeVote(a, String(a.task || a.poruchenie || ''));
+  const protectedReview = vote || cls === 'review_high' && isHigh(a);
+  const agy = participant === 'antigravity';
+  const literary = agy && cls === 'text';
+  const info = {};
+  let row;
+  if (lvl && protectedReview && lvl !== 'strong') {
+    cls = 'review_high';
+    row = table.review_high || {};
+    info.ignoredLevel = lvl;
+    info.levelReason = vote ? 'голос по изменению связки' : 'проверка высокого этапа';
+  } else if (lvl) {
+    info.level = lvl;
+    info.byLevel = true;
+    row = LEVELS[participant]?.[lvl] || {};
+    if (literary) {
+      row = lvl === 'fast' ? { model: 'gemini-4-neon-low' } : table.text;
+    } else {
+      const files = Array.isArray(a.files) ? a.files.map(f => typeof f === 'string' ? f : f?.path) : [];
+      if (agy && review && lvl !== 'fast' && (codeReview(a) || files.some(f => CODE_FILE.test(String(f || ''))))) {
+        row = lvl === 'normal' ? table.review_code : { model: 'gemini-4-neon-high', fallback: table.review_high.model };
+      }
+      cls = 'уровень ' + lvl;
+    }
+  } else {
+    if (agy && cls === 'review_high' && !isHigh(a) && !vote && codeReview(a)) cls = 'review_code';
+    row = table[cls] || table.review || {};
   }
-  return { participant, class: cls, model: row.model ?? null, effort: row.effort ?? null, fallback: row.fallback ?? null, named };
+  // У agy effort литературного текста передаётся в суффиксе --model.
+  const model = a.model ?? (literary && a.effort != null ? 'gemini-4-neon-' + a.effort : row.model ?? null);
+  return { participant, class: cls, ...info, modelNamed: a.model != null, effortNamed: a.effort != null, model, effort: a.effort ?? row.effort ?? null,
+    fallback: named ? null : row.fallback ?? null, named };
 }
 
 // Строка для карточки и ответа *_send.
-function line(participant, chosen, named = chosen.named, namedModel, namedEffort) {
-  if (named) {
-    const what = [namedModel, namedEffort].filter(Boolean).join(' ') || 'по поручению';
-    return 'модель и уровень: ' + what + ' — названо в поручении';
+function line(participant, chosen, named = chosen.named, namedModel, namedEffort, sessionId) {
+  const model = namedModel ?? chosen.model, effort = namedEffort ?? chosen.effort;
+  const label = [model, effort].filter(Boolean).join(' ');
+  let origin = 'названо в поручении';
+  if (sessionId) {
+    if (!chosen.modelNamed && !chosen.effortNamed) origin = 'модель и уровень исходного сеанса';
+    else if (!chosen.modelNamed) origin = 'уровень назван в поручении, модель сеанса';
+    else if (!chosen.effortNamed) origin = 'модель названа в поручении, уровень исходного сеанса';
+    return 'модель и уровень: ' + label + ' — продолжение сеанса ' + sessionId + ' (' + origin + ')';
   }
+  if (chosen.modelNamed && !chosen.effortNamed)
+    origin = 'модель названа в поручении' + (effort ? ', уровень подобран автоматически' : '');
+  if (chosen.effortNamed && !chosen.modelNamed)
+    origin = 'уровень назван в поручении, ' + (participant === 'antigravity' && chosen.class === 'text'
+      ? 'модель выведена из уровня' : 'модель подобрана автоматически');
+  if (chosen.ignoredLevel) {
+    const what = [namedModel ?? chosen.model, namedEffort ?? chosen.effort].filter(Boolean).join(' ') || (participant === 'claude' ? 'модель аккаунта' : 'по умолчанию участника');
+    return 'модель и уровень: ' + what + ' — ' + chosen.levelReason + ' (review_high), уровень ' + chosen.ignoredLevel + ' проигнорирован' +
+      (named ? ', ' + origin : '');
+  }
+  if (named) return 'модель и уровень: ' + (label || 'по поручению') + ' — ' + origin;
   const what = [chosen.model, chosen.effort].filter(Boolean).join(' ') || (participant === 'claude' ? 'модель аккаунта' : 'по умолчанию участника');
   if (chosen.byLevel) return 'модель и уровень: ' + what + ' — уровень задан поручением (' + chosen.level + ')';
   return 'модель и уровень: ' + what + ' — выбрал мост (класс: ' + chosen.class + ')';
 }
 
-module.exports = { choose, classify, line, codeRequest, codeReview, TABLE, CLASSES, SIMPLE_TASK_CHARS, LEVELS, LEVEL_NAMES, levelOf };
+module.exports = { choose, classify, line, codeRequest, codeReview, TABLE, ROUTES, CLASSES, SIMPLE_TASK_CHARS, LEVELS, LEVEL_NAMES, levelOf };

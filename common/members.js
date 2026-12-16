@@ -71,13 +71,14 @@ function receiver(server, roster = active()) {
   // (без paused), вызывающий код сверяет members.active/слово.
   return roster.find(m => m.state !== 'removed' && adapters[m.adapter]?.server === server);
 }
-function requiredVoters() {
-  const current = voters({ external: true });
+function requiredVoters({ quotaPause = false } = {}) {
+  const allVoters = voters({ external: true });
+  const current = quotaPause ? allVoters.filter(m => !require('./reroute').quota(adapters[m.adapter].server)) : allVoters;
   // Прежний кворум базы: места Codex и Antigravity обязательны. В фазе B (team-v31)
   // обязательных имён нет — действуют все активные внешние голосующие (минимум 2 проверяется воротами).
   if (phase() !== 'B') {
     const required = { codex: 'openai', antigravity: 'google' };
-    const missing = Object.entries(required).filter(([id, family]) => !current.some(c => c.id === id && c.family === family));
+    const missing = Object.entries(required).filter(([id, family]) => !allVoters.some(c => c.id === id && c.family === family));
     if (missing.length) throw Error('Нет обязательных голосующих: изменение и этап ждёт восстановления состава (' + missing.map(([id]) => id).join(', ') + ').');
   }
   return current;

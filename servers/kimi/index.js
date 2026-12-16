@@ -4,13 +4,14 @@ const { spawn, execFile } = require('child_process');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { z } = require('zod');
+const reroute = require('../../common/reroute');
 const { stateDir } = require('../../common/paths'), locks = require('../../common/locks');
-const { readCard, logFailure, guarded } = require('../../common/cards');
+const { readCard, readJobCard, logFailure, guarded } = require('../../common/cards');
 const { format } = require('../../common/format'), access = require('../../common/access');
 const restartHold = require('../../common/restart-hold'), deadlines = require('../../common/chain-deadline');
 const launch = require('../../common/kimi-launch'), material = require('../../common/kimi-material');
 const kimiQuota = require('../../common/kimi-quota');
-const VERSION = '0.1.0', dir = path.join(stateDir, 'kimi-jobs');
+const VERSION = require('../../package.json').version, dir = path.join(stateDir, 'kimi-jobs');
 // team-v60: исчерпание подписочной квоты Kimi (5-часовое окно) — понятное сообщение владельцу вместо невнятного «код 1».
 const QUOTA_MESSAGE = 'Лимит Kimi исчерпан (5-часовое окно подписки); сброс — когда окно закончится. Повторите позже или отдайте проверку другой семье.';
 const active = new Map(), sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -22,6 +23,7 @@ function file(id) {
   return bundle;
 }
 function save(j) {
+  reroute.tag(j);
   const p = file(j.id),
     tmp = p + '.' + randomUUID() + '.tmp';
   try {
@@ -36,8 +38,8 @@ function save(j) {
     }
   } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
 }
-function load(id) {
-  const job = readCard(file(id));
+function load(id, retryMissingBundle = false) {
+  const job = (retryMissingBundle ? readJobCard : readCard)(file(id));
   if (job.resultFile) job.resultFile = require('../../common/team-store').resultPath(job, dir);
   return job;
 }
@@ -52,8 +54,8 @@ async function mutate(id, fn) {
     return j;
   } finally { await l.release(); }
 }
-async function normalized(id) {
-  let j = load(id);
+async function normalized(id, retryMissingBundle = false) {
+  let j = load(id, retryMissingBundle);
   if (access.guest()) return j;
   if (['running', 'cancelling', 'stop_unconfirmed'].includes(j.status) && (await locks.ownerState(j.owner)) === 'dead')
     j = await mutate(id, async (c) => {
@@ -138,7 +140,7 @@ async function execute(job) {
   const bundle = path.dirname(file(job.id)); let prepared, child, poll, watching, observed = new Set(), done = false, stderr = '';
   const parser = launch.parser();
   let logHome, logSince, logOffsets;
-  async function finish(code, signal, error) {
+  async function finish(code, signal, error, launchError = false) {
     if (done) return; done = true; clearInterval(poll);
     const parsed = parser.finish(code, stderr); let stopped = !child?.pid, stopError;
     try {
@@ -164,6 +166,13 @@ async function execute(job) {
       if (Number.isFinite(c.chars_out)) c.sessionCharsOut = (c.sessionCharsOut || 0) + c.chars_out;
       c.errorKind = parsed.errorKind || (error ? 'unknown' : null); c.diagnostic = stderr.replace(/[A-Z]:\\[^\r\n]*/gi, '[локальный путь]').slice(-6000);
       if (provider) c.diagnostic = provider;
+      const routeFailure = require('../../common/route-failure');
+      if (!c.stopReason && (error || code !== 0 || parsed.text == null)) {
+        const diagnosis = routeFailure.provider(provider || stderr || error);
+        const detected = provider ? routeFailure.make('quota') : diagnosis?.kind === 'quota' ? null : diagnosis;
+        routeFailure.record(c, launchError ? routeFailure.make('launch') : detected ||
+          (routeFailure.execDead(code, signal) ? routeFailure.make('exec_dead') : null));
+      }
       if (parsed.session) c.sessionId = parsed.session;
       // cache-622 (М3): токены Kimi — из журнала сеанса CLI (wire.jsonl, события usage.record последнего хода); поток их не несёт.
       try { const t = require('../../common/usage').kimiTokens(parsed.session || c.sessionId); if (t) c.tokens = t; } catch {}
@@ -268,14 +277,10 @@ async function execute(job) {
     const cli = options.command ? identity : exec.cli;
     const compatibility = launch.compatibility(cli.path);
     // Карточка могла получить отмену, пока готовилась копия: пишем только поля подготовки.
-    job = await mutate(job.id, c => Object.assign(c, prepared.fields, { launchRegistryRev: exec.launchRegistryRev, launchExecutionEligibility: exec.launchExecutionEligibility,
+    job = await mutate(job.id, c => Object.assign(c, prepared.fields, { launchRegistryRev: exec.launchRegistryRev, launchExecutionEligibility: { ...exec.launchExecutionEligibility, sends: mcp.policy === 'project' },
       ...(vote ? { launchEligibility: vote.launchEligibility } : {}), ...(voteReason ? { voteIneligibleReason: voteReason } : {}),
       ...(prof ? { profileName: prof.name, profileKind: prof.kind, profileTools: prof.tools, profileSha256: prof.sha256 } : {}),
       mcpPolicy: mcp.policy, ...(mcp.policy === 'project' ? { mcpServers: mcp.servers } : {}), outgoingCount: 0,
-      // team-v56 Л1 (ревью Kimi круг 4): хеш реализации исходящих Kimi в карточку при запуске — приёмка сверяет, что
-      // родительское поручение Kimi выполнено ТЕКУЩЕЙ реализацией (cli.sha256 уже записан рядом). Так ссылки нельзя подставить
-      // операциями, выполненными при другой привязке.
-      implHash: launch.implementationHash(),
       cli, compatibility, requestedModel: job.model, launchModel: job.model, modelArgumentConfirmed: false, modelConfirmed: false, reportedModel: null, executionIsolation: 'none' }));
     admitExecution();
     if (require('../../common/members').recipientPaused('kimi', job.fallbackWord) || deadlines.parentTerminal(job) || deadlines.deadlinePassed(job)) throw Error('Допуск изменился перед запуском.');
@@ -307,7 +312,7 @@ async function execute(job) {
         await mutate(job.id, c => {
           if (c.status !== 'running' || c.stopReason || c.launch === 'forbidden') throw Error('Запуск отменён до создания процесса.');
           if (deadlines.parentTerminal(c) || deadlines.deadlinePassed(c)) throw Error('Родитель или срок не допускает запуск.');
-          const extra = job.mcpPolicy === 'project' ? { [require('../../common/kimi-mcp').TRUST_VAR]: '1' } : {};
+          const extra = { ...mcp.trust };
           if (job.effort !== undefined) extra.KIMI_MODEL_THINKING_EFFORT = job.effort;
           logSince = Date.now();
           child = spawn(launchPath, [...(options.prefixArgs || []), ...launch.args({ model: job.model, jobId: job.id, inputFile: job.inputFile, profileFile: job.profileFile, sessionId: job.sessionId })], { cwd: job.executionFolder,
@@ -315,7 +320,7 @@ async function execute(job) {
           observed.add(child.pid); active.set(job.id, { child, job, observed });
           child.stdout.on('data', guarded(d => { fs.appendFileSync(path.join(bundle, 'stream.ndjson'), d); parser.push(d); }));
           child.stderr.on('data', guarded(d => { stderr = (stderr + d.toString('utf8')).slice(-12000); }));
-          child.on('error', guarded(e => finish(null, null, e.message)));
+          child.on('error', guarded(e => finish(null, null, e.message, true)));
           child.on('close', guarded((code, signal) => finish(code, signal)));
           // Опрос уже установлен, даже если последующая запись PID не удастся.
           poll = setInterval(guarded(async () => {
@@ -391,7 +396,7 @@ function resolveContinuation(a, { write, fullAccess, from, folder, parentJob, ow
   if (paths.canon(prior.folder) !== paths.canon(folder)) throw Error('Сохраните исходную папку продолжаемого поручения Kimi.');
   if ((prior.write === true) !== write || (prior.fullAccess === true) !== fullAccess) throw Error('Продолжение не повышает права: сохраните write/full_access исходного поручения.');
   if ((prior.role || null) !== (a.role || null)) throw Error('Сохраните роль исходного продолжаемого поручения.');
-  const bin = currentBinary(); if (!bin) throw Error('Исполнитель Kimi не найден для продолжения.');
+  const bin = currentBinary(); if (!bin) throw require('../../common/route-failure').error('launch', 'Исполнитель Kimi не найден для продолжения.');
   const cli = launch.identity(bin);
   if (!prior.cli || prior.cli.sha256 !== cli.sha256) throw Error('Сменился CLI: продолжение прежнего сеанса невозможно, начните новый сеанс.');
   const sessionCwd = prior.sessionCwd || prior.executionFolder;
@@ -410,7 +415,11 @@ async function send(a) {
   // team-v63 (п.19): продолжение (continue_id) при свежей отметке — тот же быстрый отказ (кроме force).
   if (a.force !== true && !access.guest()) {
     const qm = require('../../common/quota-mark').blocked(list());
-    if (qm.blocked) return reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('Kimi', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.');
+    if (qm.blocked) {
+      const failure = require('../../common/route-failure');
+      return { ...reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('Kimi', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.'),
+        _meta: { routeFailure: failure.make(qm.kind === 'balance' ? 'no_money' : 'quota', undefined, qm.reset) } };
+    }
   }
   // team-v63 (п.1/п.20): вложения мост читает сейчас (отказ на нечитаемом файле — до постановки). Текст вложений НЕ вклеивается
   // в a.task/job.task (как у codex/deepseek): он уходит в отдельный файл (.attach.txt) и подмешивается на этапе сборки input
@@ -420,7 +429,7 @@ async function send(a) {
   const mc = require('../../common/model-choice');
   // cache-622 (М5/Б4): класс задачи — по аргументам вызова, как прежде (до дополнения материала опорой и ворот этапа);
   // модель и уровень выбираются ниже, после полной проверки продолжения.
-  const chooseArgs = { ...a, model: undefined, effort: undefined };
+  const chooseArgs = { ...a };
   const modelNamed = a.model !== undefined || a.effort !== undefined;
   if (a.model !== undefined) launch.model(a.model);
   access.guard('kimi', 'kimi_send', a);
@@ -429,7 +438,7 @@ async function send(a) {
   require('../../common/scratch-folder').ensure(a);
   if (!path.isAbsolute(a.folder || '') || !fs.statSync(a.folder).isDirectory()) throw Error('Нужна абсолютная существующая папка.');
   material.roots({ folder: a.folder });
-  if (!currentBinary() && !access.guest()) throw Error('Исполнитель Kimi не найден.');
+  if (!currentBinary() && !access.guest()) throw require('../../common/route-failure').error('launch', 'Исполнитель Kimi не найден.');
   if (a.work && !a.stage && a.role !== 'совет') throw Error('Для работы укажите этап.'); // team-v59 ч3: совет — этап не обязателен (незарегистрированная работа примется ярлыком)
   if (require('../../common/members').recipientPaused('kimi', a.fallbackWord)) throw Error('Kimi на паузе.');
   const extra = require('../../common/brief-support').text(require('../../common/brief-support').support(a.folder, a.opora));
@@ -459,12 +468,10 @@ async function send(a) {
       delete a.continue_id; delete chooseArgs.continue_id;
     } else contPrior = seen; // свой ли он — проверит resolveContinuation до публикации карточки
   }
-  const choice = mc.choose('kimi', chooseArgs);
+  const choice = mc.choose('kimi', { ...chooseArgs, stageLevel: a.stageLevel, replaces: a.replaces, replacementEvidence: a.replacementEvidence, changeReview: a.changeReview });
   const effort = contPrior ? (contPrior.effort ?? undefined) : (a.effort ?? choice.effort);
   a.model = launch.model(a.model ?? (contPrior?.model || choice.model));
-  const modelChoiceLine = contPrior && !modelNamed
-    ? 'модель и уровень: ' + [a.model, effort].filter(Boolean).join(' ') + ' — продолжение сеанса ' + contPrior.id + ' (уровень исходного сеанса)'
-    : mc.line('kimi', choice, modelNamed, a.model, effort);
+  const modelChoiceLine = mc.line('kimi', choice, modelNamed, a.model, effort, contPrior?.id);
   // team-v56 А2 (ревью Codex №4): явное продолжение собственного сеанса (continue_id) разрешается ПОСЛЕ проверки request_id
   // (ниже), иначе идемпотентный повтор уже принятого продолжения из needs_decision упирался бы в «уже продолжено» вместо
   // возврата прежнего jobId. Поля продолжения дописываются в job после дедупа; reservation и передача вершины цепочки —
@@ -573,8 +580,10 @@ async function send(a) {
   return view(load(id));
 }
 async function queue() {
-  if (access.guest() || scanning || closing || !currentBinary()) return; scanning = true;
+  if (access.guest() || scanning || closing) return; scanning = true;
   try {
+    if (!currentBinary()) await reroute.unavailableQueue(list(), mutate);
+    if (!currentBinary()) return;
     for (const j of list()) {
       // team-v61 (п.3): Kimi НЕ возобновляет поручение автоматически (в отличие от очередей Codex/Antigravity — её execute
       // не рассчитан на повтор-резюме). Пока окно квоты не истекло (nextAttemptAt в будущем), waiting_quota служит честным
@@ -617,8 +626,8 @@ async function start(testOptions = {}) {
   options = testOptions; fs.mkdirSync(dir, { recursive: true });
   const server = new McpServer({ name: 'kimi', version: VERSION }, require('../../common/server-instructions').options('kimi'));
   function register(name, title, schema, fn) {
-    if (!access.offered('kimi', name)) return;
-    server.registerTool(name, { title, description: title, inputSchema: require('../../common/schema').compatible(schema) }, async a => {
+    if (name === 'kimi_send') schema.reroute = z.boolean().optional();
+    const run = reroute.declare('kimi', name, schema, async a => {
       try {
         // team-v62 (взгляд участников): обработчику нужно перенесённое состояние — дождёмся конца первичной миграции (с
         // пределом). initialize/tools/list сюда не попадают. По превышении — понятный текст с предложением повторить.
@@ -627,15 +636,17 @@ async function start(testOptions = {}) {
         if (name === 'kimi_send') { const r = launch.refusal(a); if (r) throw Error(r); launch.model(a.model); }
         access.guard('kimi', name, a);
         return name === 'kimi_send' ? await require('../../common/work-owner').withWork(a, () => fn(a)) : await fn(a);
-      } catch (e) { return reply({ id: a.id, status: 'failed' }, 'Ошибка: ' + e.message, 'Исправьте причину.', true); }
+      } catch (e) { return require('../../common/route-failure').attach(reply({ id: a.id, status: 'failed' }, 'Ошибка: ' + e.message, 'Исправьте причину.', true), e); }
     });
+    if (access.offered('kimi', name))
+      server.registerTool(name, { title, description: title, inputSchema: require('../../common/schema').compatible(schema) }, run);
   }
-  register('kimi_send', 'Поручить Kimi: чтение/проверка, запись write=true, программы full_access=true по профилю; продолжение своего сеанса continue_id; совет/текст может сам давать поручения Codex/DeepSeek и спрашивать дирижёра (MCP проекта), «проверка» — только чтение без делегирования', { folder: z.string().optional(), ...require('../../common/stage-schema').send, task: z.string().min(1), text: z.string().optional(),
+  register('kimi_send', 'Поручить Kimi: чтение/проверка, запись write=true, программы full_access=true по профилю; продолжение своего сеанса continue_id; совет/текст с ролью sends может давать подпоручения и спрашивать дирижёра (MCP проекта), «проверка» — только чтение без делегирования', { folder: z.string().optional(), ...require('../../common/stage-schema').send, task: z.string().min(1), text: z.string().optional(),
     files: z.array(z.union([z.string(), z.object({ path: z.string(), lines: z.string().optional() })])).optional(), level: z.enum(['fast', 'normal', 'strong']).optional(), force: z.boolean().optional(),
     model: z.string().optional(), effort: z.enum(['low', 'high', 'max']).optional(), write: z.boolean().default(false), full_access: z.boolean().default(false), continue_id: z.string().optional(), change: z.string().optional().describe('Имя открытого изменения из team_change для нового поручения с ролью «проверка», без записи.'), owner: z.string().optional(), work: z.string().optional(), stage: z.string().optional(), request_id: z.string().optional() }, send);
   register('kimi_result', 'Результат Kimi', { id: z.string(), wait_sec: z.number().int().min(0).max(40).default(0), from_char: z.number().int().min(0).default(0) }, async a => {
-    const end = Date.now() + a.wait_sec * 1000; let j = await normalized(a.id);
-    while (['queued', 'running', 'cancelling'].includes(j.status) && Date.now() < end) { await sleep(100); j = await normalized(a.id); }
+    const end = Date.now() + a.wait_sec * 1000; let j = await normalized(a.id, true);
+    while (['queued', 'running', 'cancelling'].includes(j.status) && Date.now() < end) { await sleep(100); j = await normalized(a.id, true); }
     // team-v56 Л2 (ревью круг 5, М1; круг 6): если готовый результат этого поручения-потомка выдаётся его родителю (parentJob ==
     // текущее поручение вызывающего), фиксируем в карточке потомка факт выдачи (кому/когда/sha). Отметку строим по тому же
     // снимку j и from_char, что уходят в view (иначе гонка снимок/карточка засчитала бы невыданный результат). Служебный
@@ -648,7 +659,7 @@ async function start(testOptions = {}) {
     // team-v56 А2: показываем needs_decision и ВСЕ известные блокирующие состояния А5, а также любые карточки с
     // stopUnconfirmed/treeWarning/holdsFolder или незавершённой session-reservation — независимо от status. Неизвестный
     // status — с диагностикой и пометкой блокировки; перечень не ограничен прежними пятью значениями.
-    const KNOWN = ['queued', 'running', 'cancelling', 'cancel_requested', 'cancelling', 'waiting_quota', 'applying', 'migration_conflict', 'delivery_unclear',
+    const KNOWN = ['queued', 'running', 'cancelling', 'cancel_requested', 'cancelling', 'waiting_quota', 'applying', 'migration_conflict', 'delivery_unclear', 'rerouted',
       'stop_unconfirmed', 'needs_decision', 'lost', 'done', 'failed', 'cancelled', 'applied', 'stop_confirmed'];
     const BLOCKING = ['queued', 'running', 'cancelling', 'cancel_requested', 'waiting_quota', 'applying', 'migration_conflict', 'delivery_unclear', 'stop_unconfirmed', 'needs_decision', 'lost'];
     const all = list(), adm = require('../../common/job-admission');
@@ -657,10 +668,18 @@ async function start(testOptions = {}) {
     const note = j => (j.holdsFolder ? ' [держит папку]' : '') + (j.stopUnconfirmed ? ' [остановка не подтверждена]' : '') + (j.treeWarning ? ' [дерево не подтверждено]' : '') +
       (j.status === 'needs_decision' ? ' [нужно решение; продолжение по continue_id]' : '') + (KNOWN.includes(j.status) ? '' : ' [НЕИЗВЕСТНЫЙ статус — заблокировано]');
     const rows = all.filter(j => held(j) || !KNOWN.includes(j.status)).map(j => j.id + ': ' + j.status + note(j));
-    return reply({ status: 'done' }, 'Сервер ' + VERSION + '; CLI: ' + (currentBinary() || 'не найден') + '; версия: ' + (launch.compatibility(currentBinary())?.version || 'не проверена') +
-      '; модель по умолчанию: ' + launch.DEFAULT + '; квота неизвестна; совместимость: ' + (launch.compatibility(currentBinary()) ? 'проверена' : 'не проверена') + '\n' + rows.join('\n'));
+    const binary = currentBinary();
+    const version = await launch.versionStatus(binary, stateDir, options.prefixArgs, all, server.server.getClientVersion()?.name);
+    return reply({ status: 'done' }, 'Сервер ' + VERSION + '; CLI: ' + (binary || 'не найден') + '; версия: ' + version +
+      '; модель по умолчанию: ' + launch.DEFAULT + '; квота неизвестна' + '\n' + rows.join('\n'));
   });
+  if (testOptions.embedded) {
+    restartServer = await reroute.embeddedRestart('kimi');
+    if (!access.guest()) setInterval(guarded(queue), 1000).unref();
+    return server;
+  }
   restartServer = access.guest() ? null : restartHold.serverAsync(stateDir, 'kimi');
+  reroute.bind('kimi', restartServer);
   const owner = await locks.startOwner({ version: VERSION, file: __filename }); if (!owner.ok) throw Error('Не удалось открыть канал владельца.');
   process.stdin.on('close', guarded(shutdown)); process.stdin.on('end', guarded(shutdown)); process.on('SIGINT', guarded(shutdown)); process.on('SIGTERM', guarded(shutdown)); server.server.onclose = guarded(shutdown);
   try { require('../../common/state-migration').arm(); } catch {} // team-v63 (п.18): взвести барьер миграции до connect
@@ -675,4 +694,5 @@ async function start(testOptions = {}) {
   return server;
 }
 if (require.main === module) start().catch(e => { logFailure(e); process.exit(1); });
-module.exports = { start };
+let embedded;
+module.exports = { start, routeInit: () => embedded ||= start({ embedded: true }) };

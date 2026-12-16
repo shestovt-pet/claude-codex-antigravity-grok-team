@@ -29,13 +29,13 @@ T('вложения: размеченные блоки, срез строк, х�
 
 // ───────── п.3 уровень модели ─────────
 T('уровень модели fast/normal/strong задаёт конфигурацию, model сильнее', () => {
-  for (const [level, model, effort] of [['fast', 'gpt-6.2-sol', 'medium'], ['normal', 'gpt-6.2-sol', 'high'], ['strong', 'gpt-6.2-astra', 'high']]) {
+  for (const [level, model, effort] of [['fast', 'gpt-6.3-astra', 'medium'], ['normal', 'gpt-6.3-astra', 'high'], ['strong', 'gpt-6.3-astra', 'high']]) {
     assert.deepEqual(['class', 'model', 'effort'].map(k => mc.choose('codex', { task: 'x', level })[k]), ['уровень ' + level, model, effort]);
   }
   assert.equal(mc.choose('antigravity', { poruchenie: 'x', level: 'fast' }).model, 'gemini-4-hydrogen-low');
   assert.equal(mc.choose('deepseek', { task: 'x', level: 'fast' }).model, 'deepseek-flash');
   assert.equal(mc.choose('deepseek', { task: 'x', level: 'normal' }).model, 'deepseek-flash');
-  assert.equal(mc.choose('deepseek', { task: 'x', level: 'strong' }).model, 'deepseek-v4-pro');
+  assert.equal(mc.choose('deepseek', { task: 'x', level: 'strong' }).model, 'deepseek-flash');
   assert.match(mc.line('codex', mc.choose('codex', { task: 'x', level: 'fast' })), /уровень задан поручением \(fast\)/);
   assert.equal(mc.choose('codex', { task: 'x', level: 'fast', model: 'gpt-6-luna' }).named, true, 'model сильнее level');
   // граница с уровнем ЭТАПА «высокий» не задета (не-код: остаётся hydrogen-high; код теперь neon-low — см. п.б ниже)
@@ -51,9 +51,9 @@ T('п.б: Antigravity ревью кода/дифа → neon-low с откато�
   assert.match(mc.line('antigravity', c), /neon-low.*review_code/, 'строка причины называет neon-low и класс');
   // роль проверка с код-темой в тексте — тоже neon-low
   assert.equal(mc.choose('antigravity', { poruchenie: 'проверь патч', role: 'проверка' }).model, 'gemini-4-neon-low');
-  // не-код высокого этапа — прежний hydrogen-high; литературный текст — argon-high (не трогаем)
+  // не-код высокого этапа — прежний hydrogen-high; литературный текст — neon-high (временная замена Argon)
   assert.equal(mc.choose('antigravity', { poruchenie: 'оцени рассказ', rezhim: 'zamechaniya', level: 'высокий' }).model, 'gemini-4-hydrogen-high');
-  assert.equal(mc.choose('antigravity', { poruchenie: 'напиши сцену', role: 'текст' }).model, 'gemini-4-argon-high');
+  assert.equal(mc.choose('antigravity', { poruchenie: 'напиши сцену', role: 'текст' }).model, 'gemini-4-neon-high');
   // прочие участники: ревью кода без изменений
   assert.equal(mc.choose('deepseek', { task: 'проверь метод', role: 'проверка' }).model, 'deepseek-flash');
   assert.equal(mc.choose('kimi', { task: 'проверь diff', role: 'проверка' }).model, 'kimi-code/k3.1-pro');
@@ -343,7 +343,7 @@ T('Б.3: antigravity_send принимает files (вложения) и level �
   assert.match(src, /files: z\.array\(z\.union\(\[z\.string\(\), z\.object\(\{ path: z\.string\(\), lines: z\.string\(\)\.optional\(\) \}\)\]\)\)\.optional\(\)/, 'files в схеме most_poruchit');
   assert.match(src, /level: z\.enum\(\['fast', 'normal', 'strong'\]\)\.optional\(\)/, 'level в схеме');
   assert.match(src, /_att\.read\(files, \{ authorize:/, 'files читаются общим модулем attachments');
-  assert.match(src, /mc\.choose\('antigravity', \{ task: classifyMaterial \? poruchenie \+ '\\n\\n' \+ classifyMaterial : poruchenie, rezhim, fayl, opora, role: agyRole, level \}\)/, 'level передан в выбор модели');
+  assert.match(src, /mc\.choose\('antigravity', \{ \.\.\.request,[\s\S]{0,220}stageLevel: stage\?\.stage\.level/, 'уровень запроса и этапа переданы в выбор модели');
   // level доходит до модели antigravity.
   assert.equal(mc.choose('antigravity', { poruchenie: 'x', level: 'strong' }).model, 'gemini-4-hydrogen-high');
 });

@@ -1,7 +1,7 @@
 'use strict';
 // team-v56 А1: исполнение Kimi с реальными разрешениями CLI — писатель, полный доступ, профили, очищенная среда,
 // разделение допуска исполнения и голоса, таблица переходов Б0 для писателя (needs_decision при ошибке/квоте запущенного).
-// Реестр возможностей (writer/sends) включается только в тестовом реестре через f.roles — боевой реестр не меняется.
+// Эти тесты задают отдельные сочетания writer/sends для проверки профилей и отказов.
 const assert = require('assert/strict'), fs = require('fs'), path = require('path');
 const h = require('./fake-kimi'), f = h.setup(); f.active(); f.probe();
 const launch = require('../common/kimi-launch'); let c;
@@ -9,11 +9,24 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function freshFolder(name) { const dir = path.join(f.root, name); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'data.txt'), 'исходный материал'); return dir; }
 async function run(task, extra = {}) {
   const before = new Set(h.cards(f).map(j => j.id));
-  const r = await c.callTool({ name: 'kimi_send', arguments: { folder: extra.folder || f.folder, task, ...extra } });
+  const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: extra.folder || f.folder, task, ...extra } });
   const created = h.cards(f).find(j => !before.has(j.id));
   return { r, j: created ? await h.wait(f, created.id) : null };
 }
 const tests = [
+  ['629: профиль продолжения ограничивает enabledTools каждого сервера', () => {
+    const mcp = require('../common/kimi-mcp');
+    const config = profileTools => mcp.build({ job: { role:'совет', sessionId:'session', profileTools },
+      sends:true, newJobId:'test', root:f.root, state:f.state, tempFolder:f.root, serversDir:path.resolve(__dirname,'../servers') });
+    const allowed = ['mcp__codex__codex_send','mcp__team__team_ask'];
+    const built = config(['Read',...allowed,'mcp__codex__team_ask','mcp__team__team_change','mcp__*']);
+    assert.deepEqual(built.tools,allowed);
+    assert.deepEqual(built.servers,['codex','team']);
+    assert.deepEqual(built.content.mcpServers.codex.enabledTools,['codex_send']);
+    assert.deepEqual(built.content.mcpServers.team.enabledTools,['team_ask']);
+    assert.equal(config(['Read']).policy,'none');
+    assert.equal(config(undefined).policy,'none');
+  }],
   ['писатель: профиль Read/Write/Edit без Bash; правка оригинала; writeCheck; не голос; замок отпущен', async () => {
     c = await h.client(f); f.roles({ writer: true });
     const folder = freshFolder('writer-ok');
@@ -40,14 +53,14 @@ const tests = [
     assert.equal(j.fullAccess, true); assert.equal(j.profileKind, 'writer-full'); assert(j.profileTools.includes('Bash'));
     assert(fs.existsSync(path.join(folder, 'kimi-wrote.txt'))); assert(fs.existsSync(path.join(folder, 'kimi-program.txt')), 'программа выполнена под Bash');
     const lock = require('../common/write-lock').acquire(folder); assert(lock.ok); lock.release();
-    const before = h.cards(f).length; const bad = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', full_access: true } });
+    const before = h.cards(f).length; const bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', full_access: true } });
     assert(bad.isError); assert.match(h.text(bad), /требует write/); assert.equal(h.cards(f).length, before);
   }],
   ['запись без включённой роли писателя: шлюз приёма отвергает до карточки', async () => {
     f.roles({ writer: false });
     const folder = freshFolder('writer-off');
     const before = h.cards(f).length;
-    const r = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true } });
+    const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true } });
     assert(r.isError); assert.match(h.text(r), /роль писателя не включена/); assert.equal(h.cards(f).length, before, 'карточка не создана');
     assert(!fs.existsSync(path.join(folder, 'kimi-wrote.txt')));
     f.roles({ writer: true });
@@ -56,7 +69,7 @@ const tests = [
     f.roles({ writer: true });
     const folder = freshFolder('writer-prespawn'), barrier = path.join(f.root, 'wbar.json');
     await c.close(); c = await h.client(f, 'claude', { MOST_FAKE_PREPARE_BARRIER: barrier });
-    const pending = c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true } }).then(v => ({ value: v }), e => ({ error: e }));
+    const pending = c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true } }).then(v => ({ value: v }), e => ({ error: e }));
     let prep;
     try {
       for (let i = 0; i < 300 && !fs.existsSync(barrier); i++) await sleep(50);
@@ -71,10 +84,10 @@ const tests = [
     const lock = require('../common/write-lock').acquire(folder); assert(lock.ok, 'замок отпущен'); lock.release();
     await c.close(); c = await h.client(f);
   }],
-  ['ошибка/квота УЖЕ ЗАПУЩЕННОГО писателя → needs_decision; частичная запись видна; замок отпущен', async () => {
+  ['ошибка УЖЕ ЗАПУЩЕННОГО писателя → needs_decision; частичная запись видна; замок отпущен', async () => {
     f.roles({ writer: true });
     const folder = freshFolder('writer-quota');
-    const { j } = await run('FAKE:write-quota', { role: 'текст', write: true, folder });
+    const { j } = await run('FAKE:write-fail', { role: 'текст', write: true, folder });
     assert.equal(j.status, 'needs_decision', JSON.stringify(j)); assert(j.childPid, 'писатель уже запускался');
     assert(j.stopConfirmed); assert(!j.launch, 'needs_decision не запрещает продолжение');
     assert(fs.existsSync(path.join(folder, 'kimi-wrote.txt')), 'частичная запись сохранена');
@@ -107,7 +120,7 @@ const tests = [
     f.roles({ writer: true });
     const folder = freshFolder('writer-continue');
     // Исходный писатель → needs_decision + сохранённый session.resume_hint (sessionId).
-    const { j: prior } = await run('FAKE:write-quota', { role: 'текст', write: true, folder });
+    const { j: prior } = await run('FAKE:write-fail', { role: 'текст', write: true, folder });
     assert.equal(prior.status, 'needs_decision', JSON.stringify(prior)); assert.equal(prior.sessionId, 'session_fixture');
     // Явное продолжение того же сеанса.
     const { r, j: cont } = await run('FAKE:write', { role: 'текст', write: true, folder, continue_id: prior.id });
@@ -126,21 +139,21 @@ const tests = [
     assert(priorAfter.writeCheck, 'частичный writeCheck исходной карточки сохранён');
     assert(!cont.voteEligible); assert.throws(() => require('../common/kimi-review').evidence(cont));
     // Повторно продолжить исходную уже нельзя (вершина передана).
-    const again = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } });
+    const again = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } });
     assert(again.isError); assert.match(h.text(again), /завершённая карточка|уже продолжено|подтверждённой/);
   }],
   ['продолжение (А2): пустой/битый continue_id и попытка повышения прав отвергаются до карточки', async () => {
     f.roles({ writer: true });
     const folder = freshFolder('writer-continue2');
-    const { j: prior } = await run('FAKE:write-quota', { role: 'текст', write: true, folder });
+    const { j: prior } = await run('FAKE:write-fail', { role: 'текст', write: true, folder });
     assert.equal(prior.status, 'needs_decision');
     const n0 = h.cards(f).length;
-    let bad = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: '' } });
+    let bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: '' } });
     assert(bad.isError); assert.match(h.text(bad), /Пустой continue_id/);
-    bad = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: 'old' } });
+    bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: 'old' } });
     assert(bad.isError); assert.match(h.text(bad), /Некорректный номер|нет собственной карточки/);
     // Повышение прав: продолжение writer-сессии без write отвергается.
-    bad = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:success', role: 'текст', continue_id: prior.id } });
+    bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:success', role: 'текст', continue_id: prior.id } });
     assert(bad.isError); assert.match(h.text(bad), /не повышает права|write/);
     assert.equal(h.cards(f).length, n0, 'ни одна отвергнутая попытка не создала карточку');
   }],
@@ -150,11 +163,18 @@ const tests = [
     const { r, j } = await run('FAKE:delegate', { role: 'совет', folder });
     assert(!r.isError, h.text(r)); assert.equal(j.status, 'done', j.error);
     assert.equal(j.mcpPolicy, 'project');
+    assert.equal(j.launchExecutionEligibility.sends, true);
     // Конфиг — в служебной executionFolder, не в целевом проекте; целевой .kimi-code не создавался.
     const mcpFile = path.join(j.executionFolder, '.kimi-code', 'mcp.json'); assert(fs.existsSync(mcpFile), 'проектный MCP в служебной папке');
     assert(!fs.existsSync(path.join(folder, '.kimi-code', 'mcp.json')), 'целевой проект не трогаем');
     const cfg = JSON.parse(fs.readFileSync(mcpFile, 'utf8'));
-    for (const n of ['codex', 'deepseek', 'team']) assert(cfg.mcpServers[n], n);
+    for (const [name, tools] of Object.entries(require('../common/kimi-mcp').RECIPIENTS)) {
+      const entry = cfg.mcpServers[name];
+      assert.deepEqual(entry.enabledTools, tools);
+      assert.equal(entry.deferred, true);
+      assert(entry.startupTimeoutMs > 30000);
+      assert.equal(entry.toolTimeoutMs, 180000);
+    }
     // Среда MCP — ровно семь служебных полей; чужой MOST_JOB_ID/MOST_AUTHORITY/секрет не наследуются.
     assert.deepEqual(Object.keys(cfg.mcpServers.codex.env).sort(), ['MOST_CLIENT', 'MOST_JOB_ID', 'MOST_REPO_ROOT', 'MOST_STATE_DIR', 'TEMP', 'TMP', 'TMPDIR']);
     assert.equal(cfg.mcpServers.codex.env.MOST_JOB_ID, j.id); assert.equal(cfg.mcpServers.codex.env.MOST_CLIENT, 'job');
@@ -170,7 +190,7 @@ const tests = [
     // team-v56 Л2 (круг 5, М1): след получения результата теперь пишет сервер-ПОЛУЧАТЕЛЬ в карточку ПОТОМКА (resultDeliveries),
     // а не мост-родитель из stream.ndjson. Здесь потомок — подставная карточка codex (настоящий сервер codex не запускается),
     // поэтому отметки выдачи у неё нет, и у родителя поля resultsReceived больше нет. Фактическая запись отметки проверяется в
-    // kimi-server (kimi_result выдаёт результат потомка его родителю), а приёмка по отметке — в kimi-deploy.
+    // kimi-server (kimi_result выдаёт результат потомка его родителю).
     assert.equal(j.resultsReceived, undefined, 'ненадёжный resultsReceived родителя убран');
     assert.equal(child.resultDeliveries, undefined, 'без настоящего сервера-получателя отметки выдачи нет');
     f.roles({ sends: false });
@@ -262,16 +282,16 @@ const tests = [
     const { j: foreign } = await run('FAKE:read-session', { role: 'совет', folder, effort: 'max', owner: 'чужой-сеанс' });
     assert.equal(foreign.status, 'done', foreign.error);
     const before = h.cards(f).length;
-    const bad = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:read-session', role: 'совет', continue_id: foreign.id, effort: 'low' } });
+    const bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:read-session', role: 'совет', continue_id: foreign.id, effort: 'low' } });
     assert(bad.isError, h.text(bad)); assert.match(h.text(bad), /тому же владельцу/); assert.doesNotMatch(h.text(bad), /начат новый сеанс/);
     assert.equal(h.cards(f).length, before, 'карточка не создана');
     // Другая роль (недопустимое продолжение) с другим уровнем — тоже отказ.
-    const badRole = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:read-session', role: 'текст', continue_id: foreign.id, effort: 'low', owner: 'чужой-сеанс' } });
+    const badRole = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:read-session', role: 'текст', continue_id: foreign.id, effort: 'low', owner: 'чужой-сеанс' } });
     assert(badRole.isError, h.text(badRole)); assert.match(h.text(badRole), /Сохраните роль/);
     // Уже продолженный — отказ даже при другом уровне.
     const { j: cont } = await run('FAKE:read-session', { role: 'совет', folder, continue_id: foreign.id, owner: 'чужой-сеанс' });
     assert.equal(cont.previous, foreign.id);
-    const twice = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:read-session', role: 'совет', continue_id: foreign.id, effort: 'low', owner: 'чужой-сеанс' } });
+    const twice = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:read-session', role: 'совет', continue_id: foreign.id, effort: 'low', owner: 'чужой-сеанс' } });
     assert(twice.isError, h.text(twice)); assert.match(h.text(twice), /уже продолжено/);
     // Свой допустимый сеанс с другим уровнем — новый сеанс с пометкой (уровень своего сеанса).
     const { r: ok, j: fresh } = await run('FAKE:read-session', { role: 'совет', folder, continue_id: cont.id, effort: 'low', owner: 'чужой-сеанс' });
@@ -310,11 +330,11 @@ const tests = [
     const { j: plain } = await run('FAKE:success Дай оценку этому изменению', { role: 'проверка' });
     assert.equal(plain.effort, 'high'); assert.equal(plain.changeReview, undefined);
     for (const [extra, re] of [[{ change: 'missing' }, /не найдено/], [{ role: 'совет' }, /допустим для нового поручения Kimi/]]) {
-      const bad = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:success', role: 'проверка', change: changeReview.name, ...extra } });
+      const bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:success', role: 'проверка', change: changeReview.name, ...extra } });
       assert(bad.isError, JSON.stringify(extra)); assert.match(h.text(bad), re);
     }
     fs.writeFileSync(changeFile, JSON.stringify({ ...changeReview, status: 'закрыто без слияния' }));
-    const closed = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:success', role: 'проверка', change: changeReview.name } });
+    const closed = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:success', role: 'проверка', change: changeReview.name } });
     assert(closed.isError); assert.match(h.text(closed), /открытая карточка/);
   }],
   ['cache-622 (М3): токены Kimi — из журнала сеанса CLI (wire.jsonl, последний ход), tokens_in/tokens_cached/tokens_out', async () => {
@@ -336,10 +356,10 @@ const tests = [
     await c.close(); c = await h.client(f, 'claude', { MOST_FAKE_STOP_FAULT: 'continue-commit' });
     f.roles({ writer: true });
     const folder = freshFolder('recover');
-    const { j: prior } = await run('FAKE:write-quota', { role: 'текст', write: true, folder });
+    const { j: prior } = await run('FAKE:write-fail', { role: 'текст', write: true, folder });
     assert.equal(prior.status, 'needs_decision', JSON.stringify(prior));
     // Продолжение: commit перехода вершины прервётся → reservation recovery_required.
-    const bad = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } });
+    const bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } });
     assert(bad.isError, h.text(bad));
     const key = require('../common/job-admission').sessionKey(prior.cli.sha256, prior.sessionId, prior.executionFolder);
     const res = require('../common/job-admission').readSession(f.state, key);
@@ -354,18 +374,18 @@ const tests = [
     const res2 = require('../common/job-admission').readSession(f.state, key);
     assert(res2 && res2.status === 'recovery_required', 'reservation recovery_required пережила проход очереди: ' + JSON.stringify(res2));
     // Повторное продолжение той же тройки блокируется (reservation recovery_required).
-    const again = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } });
+    const again = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } });
     assert(again.isError); assert.match(h.text(again), /SESSION_BUSY|восстановлен|recovery|уже продолжено/i);
     await c.close(); c = await h.client(f);
   }],
   ['продолжение (А2/И10): другой владелец (owner) того же отправителя продолжить не может; тот же owner — проходит', async () => {
     f.roles({ writer: true });
     const folder = freshFolder('owner-cont');
-    const { j: prior } = await run('FAKE:write-quota', { role: 'текст', write: true, folder, owner: 'влад-A' });
+    const { j: prior } = await run('FAKE:write-fail', { role: 'текст', write: true, folder, owner: 'влад-A' });
     assert.equal(prior.status, 'needs_decision'); assert.equal(prior.ownerLabel, 'влад-A');
     const n0 = h.cards(f).length;
     // Другой владелец (owner=влад-B) того же отправителя (claude) — отказ до карточки.
-    const bad = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, owner: 'влад-B' } });
+    const bad = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, owner: 'влад-B' } });
     assert(bad.isError); assert.match(h.text(bad), /тому же владельцу|родительскому|parentJob/);
     assert.equal(h.cards(f).length, n0, 'чужой владелец не создал карточку');
     // Тот же владелец — продолжение проходит.
@@ -375,10 +395,10 @@ const tests = [
   ['продолжение (А2/И11): отказ до spawn финализирует карточку через finalizeCard (launch=forbidden, finalizedAt, reservation снята)', async () => {
     f.roles({ writer: true });
     const folder = freshFolder('cont-prespawn'), barrier = path.join(f.root, 'cbar.json');
-    const { j: prior } = await run('FAKE:write-quota', { role: 'текст', write: true, folder });
+    const { j: prior } = await run('FAKE:write-fail', { role: 'текст', write: true, folder });
     assert.equal(prior.status, 'needs_decision'); assert(prior.sessionId);
     await c.close(); c = await h.client(f, 'claude', { MOST_FAKE_PREPARE_BARRIER: barrier });
-    const pending = c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } }).then(v => ({ value: v }), e => ({ error: e }));
+    const pending = c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id } }).then(v => ({ value: v }), e => ({ error: e }));
     let prep;
     try {
       for (let i = 0; i < 300 && !fs.existsSync(barrier); i++) await sleep(50);
@@ -393,6 +413,56 @@ const tests = [
     const key = require('../common/job-admission').sessionKey(prior.cli.sha256, prior.sessionId, prior.executionFolder);
     assert.equal(require('../common/job-admission').readSession(f.state, key), null, 'session-reservation снята финализацией');
     await c.close(); c = await h.client(f);
+  }],
+  ['630: подставной Kimi получает номер до запуска основного DeepSeek, повтор и настоящий result', async () => {
+    const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+    const fake = path.join(__dirname, 'fake-dsh.cmd');
+    f.store.update(f.store.read().rev, roster => {
+      roster.members.find(m => m.id === 'kimi').roles.sends = true;
+      const ds = roster.members.find(m => m.id === 'deepseek');
+      ds.roles.receives = true; ds.adapter_params.path = fake;
+    }, { action: 'test', who: 'test', reason: '630' }, { phase: 'B' });
+    // Состояние из тысяч завершённых карточек, холодный процесс MCP и готовый индекс.
+    const history = path.join(f.state, 'deepseek-jobs');
+    fs.mkdirSync(history, { recursive: true });
+    const old = '2025-01-01T00:00:00.000Z';
+    for (let i = 0; i < 4161; i++) {
+      const id = 'fixture630-' + i;
+      fs.writeFileSync(path.join(history, id + '.json'), JSON.stringify({ id, status: 'done',
+        startedAt: old, finishedAt: old, task: 'x'.repeat(2048) }));
+    }
+    const indexed = require('../common/team-store').list('deepseek', false);
+    assert.equal(indexed.jobs.filter(j => j.id.startsWith('fixture630-')).length, 4161);
+    const main = new Client({ name: 'main-test', version: '1' });
+    try {
+      const sent = await c.callTool({ name: 'kimi_send', arguments: { task: 'FAKE:round', role: 'совет', folder: freshFolder('round'), reroute: false } });
+      assert(!sent.isError, h.text(sent));
+      const parent = h.cards(f).find(j => j.task === 'FAKE:round');
+      const marker = path.join(parent.tempFolder, 'queued.json');
+      const end = Date.now() + 185000;
+      while (!fs.existsSync(marker) && Date.now() < end) {
+        const card = h.cards(f).find(j => j.id === parent.id);
+        assert.equal(card.status, 'running', card.error);
+        await sleep(100);
+      }
+      const { id, elapsed } = JSON.parse(fs.readFileSync(marker));
+      assert(elapsed < 30000, 'send без двукратного запаса: ' + elapsed);
+      const transport = new StdioClientTransport({ command: process.execPath, args: [require.resolve('../servers/deepseek')],
+        env: { ...process.env, MOST_PROBE_ONLY: '0', DSH_PATH: fake, MOST_DSH_NO_PROFILES: '1', MOST_QUEUE_TICK_MS: '250' }, stderr: 'pipe' });
+      await main.connect(transport);
+      const final = await h.wait(f, parent.id, 120000);
+      assert.equal(final.status, 'done', final.error);
+      const times = JSON.parse(fs.readFileSync(path.join(parent.tempFolder, 'times.json')));
+      console.log('630: 4161 карточка, мс', JSON.stringify(times));
+      assert.equal(times.length, 6);
+      assert(times.every(t => t.ms < 60000));
+      assert.deepEqual(final.delegations, [id]);
+      const child = JSON.parse(fs.readFileSync(path.join(f.state, 'deepseek-jobs', id + '.json')));
+      assert.equal(child.parentJob, parent.id);
+      assert.equal(child.status, 'done');
+      assert(child.resultDeliveries.some(r => r.to === parent.id));
+    } finally { await main.close(); }
   }],
   ['исполнение отдельно от голоса: voter=false — проверка исполняется, но голос не выдаётся', async () => {
     f.roles({ voter: false });

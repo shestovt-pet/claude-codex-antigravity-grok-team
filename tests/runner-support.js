@@ -8,9 +8,12 @@ function environment(parent, temp) {
   // боевой сервер её никогда не учитывает. Точечные проверки четырёх условий ставят вход через внутренние зависимости
   // (chat-origin.setTest/withOrigin), а не через эту переменную.
   Object.assign(env, { MOST_NOTIFY: 'off', MOST_AFTER_DEPLOY: 'off', MOST_TEST_KEEP: '1', MOST_TEST_CHAT_ORIGIN: 'proven',
+    CODEX_PATH: path.join(temp, 'missing-codex.exe'), CLAUDE_PATH: path.join(temp, 'missing-claude.exe'),
+    DSH_PATH: path.join(temp, 'missing-dsh.exe'), AGY_PATH: path.join(temp, 'missing-agy.exe'),
     MOST_KIMI_WORK_ROOT: path.join(temp, 'kimi-work'), MOST_KIMI_TEMP_ROOT: path.join(temp, 'kimi-temp'), MOST_CODEX_JOBS_DIR: '', MOST_CODEX_ARCHIVE_DIR: '', TEMP: temp, TMP: temp, TMPDIR: temp,
     // team-v46 п.5а: папки записи тестов — вне любого репозитория связки (системный TEMP до подмены).
     MOST_TEST_OUTSIDE: path.join(parent.TEMP || parent.TMP || require('os').tmpdir(), 'most-tests-outside') });
+  fs.mkdirSync(env.MOST_TEST_OUTSIDE, { recursive: true });
   for (const [name, file] of Object.entries({ AGY_CLI_SETTINGS: 'settings.json', CODEX_RULES: 'codex.md', AGY_RULES: 'agy.md',
     AGY_QUOTA_FILE: 'quota.json', CODEX_CONFIG: 'codex.toml', AGY_MCP_CONFIG: 'agy-mcp.json',
     DSH_CONFIG: 'dsh.yml', DSH_RULES: 'dsh.md', AGY_CONFIG: 'permissions.json' })) env['MOST_' + name] = path.join(temp, 'missing-' + file);

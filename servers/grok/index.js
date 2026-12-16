@@ -5,7 +5,7 @@ const { z } = require('zod');
 const { Grok } = require('../../common/grok');
 const { format } = require('../../common/format');
 const access = require('../../common/access');
-const grok = new Grok(), testGrok = new Grok(undefined, { test: true }), server = new McpServer({ name: 'grok', version: '0.5.9' }, require('../../common/server-instructions').options('grok'));
+const grok = new Grok(), testGrok = new Grok(undefined, { test: true }), server = new McpServer({ name: 'grok', version: require('../../package.json').version }, require('../../common/server-instructions').options('grok'));
 function register(name, title, schema, fn) {
   if (!access.offered('grok', name)) return;
   server.registerTool(name, { title, description: title,

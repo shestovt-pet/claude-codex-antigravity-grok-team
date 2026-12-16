@@ -10,15 +10,17 @@
 // Нечитаемые и незнакомые статусы НЕ трогаются. Запускается сервером team в фоне после ответа на initialize, не чаще раза
 // в сутки (метка времени на диске). Пишет одну строку в журнал моста: «удалено N».
 const fs = require('fs'), path = require('path');
-const STABLE = new Set(['done', 'applied', 'cancelled', 'failed', 'lost']);
+const STABLE = new Set(['done', 'applied', 'cancelled', 'failed', 'lost', 'rerouted']);
 const UUID = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g;
 const AGY = /\b[a-z0-9]{8}_[0-9a-f]{6}\b/g;
-const STORES = ['codex-jobs', 'deepseek-jobs', 'grok-jobs', 'claude-jobs', 'kimi-jobs', 'jobs'];
+const ROUTE = /\b[a-f0-9]{64}\b/g;
+const STORES = ['codex-jobs', 'deepseek-jobs', 'grok-jobs', 'claude-jobs', 'kimi-jobs', 'qwen-jobs', 'jobs', 'routes'];
 const WEEK = 7 * 86400000;
 
 function tokens(text, set) {
   for (const m of text.matchAll(UUID)) set.add(m[0].toLowerCase());
   for (const m of text.matchAll(AGY)) set.add(m[0]);
+  for (const m of text.matchAll(ROUTE)) set.add(m[0]);
 }
 function walk(p, cb) {
   let st; try { st = fs.lstatSync(p); } catch { return; }
@@ -28,7 +30,7 @@ function walk(p, cb) {
 function newestMtime(paths) { let m = 0; for (const p of paths) walk(p, (_, st) => { if (st.mtimeMs > m) m = st.mtimeMs; }); return m; }
 
 function referenceSets(stateDir, repoRoot) {
-  const refOpen = new Set(), lockRefs = new Set();
+  const refOpen = new Set(), lockRefs = new Set(), admissions = new Map(), openScenarios = new Set();
   const changes = path.join(stateDir, 'team', 'changes'), works = path.join(repoRoot, 'works');
   for (const n of safeReaddir(changes)) {
     if (!n.endsWith('.json')) continue;
@@ -50,19 +52,41 @@ function referenceSets(stateDir, repoRoot) {
     try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
     try { S = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { S = null; }
     if (S && S.status === 'done') continue;
+    openScenarios.add(id);
     tokens(text, refOpen);
   }
   walk(path.join(stateDir, 'locks'), f => { if (f.endsWith('.json')) try { tokens(fs.readFileSync(f, 'utf8'), lockRefs); } catch {} });
-  walk(path.join(stateDir, 'admissions'), f => { if (f.endsWith('.json')) try { tokens(fs.readFileSync(f, 'utf8'), lockRefs); } catch {} });
-  return { refOpen, lockRefs };
+  walk(path.join(stateDir, 'admissions'), f => {
+    if (!f.endsWith('.json')) return;
+    try {
+      const text = fs.readFileSync(f, 'utf8');
+      const a = JSON.parse(text);
+      if (a.committed === true && a.phase === 'prepared' && a.launch === 'allowed' && a.jobId && a.requestId) {
+        const rows = admissions.get(a.jobId) || [];
+        rows.push({ file: f, requestId: a.requestId });
+        admissions.set(a.jobId, rows);
+      } else tokens(text, lockRefs);
+    } catch {}
+  });
+  for (const n of safeReaddir(path.join(stateDir, 'routes')).filter(n => /^[a-f0-9]{64}\.json$/.test(n))) {
+    let route;
+    try { route = JSON.parse(fs.readFileSync(path.join(stateDir, 'routes', n), 'utf8')); } catch { continue; }
+    const ids = (route.attempts || []).map(a => a.jobId).filter(Boolean);
+    if (refOpen.has(route.id) || ids.some(id => refOpen.has(id)) || !route.finishedAt || openScenarios.has(route.scenario?.scenario)) {
+      for (const id of ids) refOpen.add(id);
+      refOpen.add(route.id);
+    }
+  }
+  return { refOpen, lockRefs, admissions };
 }
 function safeReaddir(dir) { try { return fs.readdirSync(dir); } catch { return []; } }
 
 // Собирает набор удаляемых поручений по правилам; apply=false — только подсчёт/список (сухой прогон).
 function plan(stateDir, repoRoot, now = Date.now()) {
   const cutoff = now - WEEK;
-  const { refOpen, lockRefs } = referenceSets(stateDir, repoRoot);
+  const { refOpen, lockRefs, admissions } = referenceSets(stateDir, repoRoot);
   const result = { del: [], counts: { total: 0, del: 0, young: 0, nonfinal: 0, ref: 0, lock: 0, unreadable: 0 } };
+  const routes = new Map();
   for (const store of STORES) {
     const dir = path.join(stateDir, store);
     let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
@@ -82,8 +106,17 @@ function plan(stateDir, repoRoot, now = Date.now()) {
       result.counts.total++;
       let card; try { card = JSON.parse(fs.readFileSync(cardFile, 'utf8').replace(/^\uFEFF/, '')); if (!card || typeof card !== 'object') throw 0; }
       catch { result.counts.unreadable++; continue; } // нечитаемая — не трогаем
+      if (store === 'routes') routes.set(id, new Set([id, ...(routes.get(id) || []),
+        ...(card.attempts || []).map(a => a.jobId).filter(Boolean)]));
+      if (card.routeId) {
+        if (!routes.has(card.routeId)) routes.set(card.routeId, new Set([card.routeId]));
+        routes.get(card.routeId).add(id);
+      }
       if (!STABLE.has(card.status)) { result.counts.nonfinal++; continue; } // незнакомый/неконечный — не трогаем
       const paths = names.map(n => path.join(dir, n)), lid = id.toLowerCase();
+      const reservations = admissions.get(id) || [];
+      if (reservations.some(a => !card.routeId || a.requestId !== card.requestId)) { result.counts.lock++; continue; }
+      paths.push(...reservations.map(a => a.file));
       if (newestMtime(paths) >= cutoff) { result.counts.young++; continue; }
       if (refOpen.has(id) || refOpen.has(lid)) { result.counts.ref++; continue; }
       if (lockRefs.has(id) || lockRefs.has(lid)) { result.counts.lock++; continue; }
@@ -91,10 +124,19 @@ function plan(stateDir, repoRoot, now = Date.now()) {
       result.counts.del++;
     }
   }
+  const selected = new Map(result.del.map(e => [e.id, e]));
+  for (const [routeId, ids] of routes) {
+    if ([...ids].some(id => !selected.has(id))) {
+      result.del = result.del.filter(e => !ids.has(e.id));
+    } else {
+      for (const id of ids) selected.get(id).routeGroup = routeId;
+    }
+  }
+  result.counts.del = result.del.length;
   return result;
 }
 
-function removeSet(entry, stateDir, now = Date.now()) {
+function canRemove(entry, stateDir, now) {
   const cutoff = now - WEEK;
   // Защитная перепроверка в момент удаления: статус ещё конечный, набор старше отсечки, пути внутри хранилища.
   let card; try { card = JSON.parse(fs.readFileSync(entry.cardFile, 'utf8').replace(/^\uFEFF/, '')); } catch { return false; }
@@ -102,8 +144,25 @@ function removeSet(entry, stateDir, now = Date.now()) {
   if (newestMtime(entry.paths) >= cutoff) return false;
   const root = path.resolve(stateDir);
   for (const p of entry.paths) if (!path.resolve(p).startsWith(root + path.sep)) return false;
-  for (const p of entry.paths) { try { fs.rmSync(p, { recursive: true, force: true }); } catch {} }
-  return true;
+  return entry.paths.every(p => fs.existsSync(p));
+}
+function removeGroup(entries, stateDir, now) {
+  if (!entries.every(e => canRemove(e, stateDir, now))) return 0;
+  const staging = fs.mkdtempSync(path.join(stateDir, '.cleanup-'));
+  const moved = [];
+  try {
+    for (const entry of entries) for (const source of entry.paths) {
+      const target = path.join(staging, String(moved.length));
+      fs.renameSync(source, target);
+      moved.push({ source, target });
+    }
+  } catch {
+    for (const { source, target } of moved.reverse()) fs.renameSync(target, source);
+    fs.rmdirSync(staging);
+    return 0;
+  }
+  fs.rmSync(staging, { recursive: true, force: true });
+  return entries.length;
 }
 
 function logLine(stateDir, n) {
@@ -119,7 +178,15 @@ function logLine(stateDir, n) {
 function run({ stateDir, repoRoot, now = Date.now(), apply = true } = {}) {
   const p = plan(stateDir, repoRoot, now);
   let removed = 0;
-  if (apply) for (const entry of p.del) if (removeSet(entry, stateDir, now)) removed++;
+  if (apply) {
+    const groups = new Map();
+    for (const entry of p.del) {
+      const key = entry.routeGroup || entry.cardFile;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(entry);
+    }
+    for (const group of groups.values()) removed += removeGroup(group, stateDir, now);
+  }
   return { removed, planned: p.counts.del, counts: p.counts };
 }
 

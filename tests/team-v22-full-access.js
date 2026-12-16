@@ -83,7 +83,7 @@ function junction(link, target) {
 function internals() {
   const Module = require('module'), file = path.join(RELEASE, 'servers/codex/index.js');
   const m = new Module(file, module); m.filename = file; m.paths = [...Module._nodeModulePaths(path.dirname(file)), path.join(ROOT, 'node_modules')];
-  const source = fs.readFileSync(file, 'utf8'), end = source.lastIndexOf('\n(async () => {');
+  const source = fs.readFileSync(file, 'utf8'), end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {'));
   assert(end > 0);
   m._compile(source.slice(0, end) + '\nmodule.exports = { fullAccessAllowed, fullAccessRefusal, sandboxMode, execute, send, queue, save, load, view, active };', file);
   return m.exports;
@@ -221,10 +221,18 @@ test('О10: отказ раньше work, heartbeat, владельца и за�
   });
 });
 
-test('О11: квота без автоповтора, явное продолжение сохраняет режим', async () => withMcp(async c => {
-  const j = await send(c, { task: 'QUOTA' }); await settled(c, j.id);
-  assert.equal(card(j.id).status, 'needs_decision'); await sleep(500); assert.equal(logs().length, 1);
-  const next = await send(c, { continue_id: j.id }); await settled(c, next.id);
+test('О11: отказ по квоте без автоповтора, явное продолжение сохраняет режим', async () => withMcp(async c => {
+  const failed = await c.call('codex_send', { ...defaults(), task: 'QUOTA', reroute: false });
+  await until(() => logs().length === 1, 'единственный запуск');
+  const old = logs()[0].env.MOST_JOB_ID;
+  const refusal = await c.call('codex_result', { id: old, wait_sec: 5 });
+  assert(refusal.isError);
+  assert.match(text(refusal), /никто не доступен: codex — лимит исчерпан/);
+  if (failed.isError) assert.match(text(failed), /^никто не доступен: codex — лимит исчерпан/);
+  assert.equal(card(old).status, 'failed'); assert.equal(card(old).routeFailure.kind, 'quota');
+  assert.equal(card(old).nextAttemptAt ?? null, null);
+  await sleep(500); assert.equal(logs().length, 1);
+  const next = await send(c, { continue_id: old, force: true }); await settled(c, next.id);
   assert.equal(mode(logs().at(-1)), 'danger-full-access'); assert.equal(card(next.id).status, 'done');
 }));
 

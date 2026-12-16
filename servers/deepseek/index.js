@@ -4,6 +4,7 @@ const provenance = require('../../common/provenance');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { z } = require('zod');
+const reroute = require('../../common/reroute');
 const fs = require('fs'),
   path = require('path'),
   os = require('os'),
@@ -12,7 +13,7 @@ const { spawn, execFileSync } = require('child_process');
 const { stateDir, canon } = require('../../common/paths'),
   locks = require('../../common/locks');
 const { format } = require('../../common/format');
-const { readCard, logFailure, guarded } = require('../../common/cards');
+const { readCard, readJobCard, logFailure, guarded } = require('../../common/cards');
 const access = require('../../common/access');
 const restartHold = require('../../common/restart-hold');
 const writeLock = require('../../common/write-lock'),
@@ -24,7 +25,7 @@ function admitExecution() {
   restartServer ||= restartHold.server(stateDir, 'deepseek');
   restartHold.assertAdmitted(stateDir, restartServer);
 }
-const VERSION = '0.5.9',
+const VERSION = require('../../package.json').version,
   dir = path.resolve(process.env.MOST_DEEPSEEK_JOBS_DIR || path.join(stateDir, 'deepseek-jobs'));
 fs.mkdirSync(dir, { recursive: true });
 const active = new Map(),
@@ -71,6 +72,7 @@ function file(id) {
   return fs.existsSync(bundle) ? bundle : path.join(dir, id + '.json');
 }
 function save(j) {
+  reroute.tag(j);
   const p = file(j.id),
     tmp = p + '.' + randomUUID() + '.tmp';
   try {
@@ -85,8 +87,9 @@ function save(j) {
     }
   } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
 }
-function load(id) {
-  const job = readCard(file(id));
+function load(id, retryMissingBundle = false) {
+  const source = file(id);
+  const job = retryMissingBundle ? readJobCard(source, path.join(dir, id, 'card.json')) : readCard(source);
   if (job.resultFile) job.resultFile = require('../../common/team-store').resultPath(job, dir);
   return job;
 }
@@ -101,8 +104,8 @@ async function mutate(id, fn) {
     return j;
   } finally { await l.release(); }
 }
-async function normalized(id) {
-  let j = load(id);
+async function normalized(id, retryMissingBundle = false) {
+  let j = load(id, retryMissingBundle);
   if (access.guest()) return j;
   if (['running', 'cancelling', 'stop_unconfirmed'].includes(j.status) && (await locks.ownerState(j.owner)) === 'dead')
     j = await mutate(id, async (c) => {
@@ -202,6 +205,8 @@ async function execute(job, folderLock) {
   function line(s) {
     try {
       const e = JSON.parse(s);
+      if (e.type === 'error' || e.type === 'turn.failed' || e.is_error)
+        job.providerFailure = require('../../common/route-failure').provider(e.error || e) || job.providerFailure;
       if (e.type === 'session' && e.sessionId) { job.sessionId = e.sessionId; mutate(job.id, c => { c.sessionId = e.sessionId; }).catch(logFailure); }
       // cache-622 (М3): dsh отдаёт usage в событиях status/step_end (inputTokens без кэша, cacheReadTokens, cacheWriteTokens,
       // outputTokens; живая проба dsh 0.2.2-rc.5 23.11.2026) — суммируем по шагам хода. usage в final (если появится) главнее.
@@ -211,7 +216,7 @@ async function execute(job, folderLock) {
       if (e.type === 'tool_call') provenance.observe(job, 'deepseek', { toolNames: [e.tool] });
     } catch {}
   }
-  async function finish(code, error) {
+  async function finish(code, error, launchError = false, signal) {
     if (done) return;
     done = true;
     clearTimeout(timer);
@@ -229,6 +234,14 @@ async function execute(job, folderLock) {
         clearFormat();
       }
       await mutate(job.id, (c) => {
+        if (c.routeId && c.stopConfirmed && ['failed', 'rerouted'].includes(c.status) && c.routeFailure) {
+          c.lateResult = { at: new Date().toISOString(), exitCode: code, completed: !!completed };
+          return;
+        }
+        const routeFailure = require('../../common/route-failure');
+        if (!c.stopReason && (error || code !== 0 || !completed))
+          routeFailure.record(c, launchError ? routeFailure.make('launch') : job.providerFailure || routeFailure.provider(error || errors) ||
+            (routeFailure.execDead(code, signal) ? routeFailure.make('exec_dead') : null));
         if (job.write && formatResult) Object.assign(c, formatResult);
         if (!writes) { c.writes = null; c.writesUnknown = 'список записанных файлов не составлен'; }
         else if (c.writes !== null) {
@@ -239,9 +252,12 @@ async function execute(job, folderLock) {
         c.sessionId = job.sessionId;
         // team-v35: модель и доказательство — маршрут поставщика DeepSeek (запрошенная модель), с честной пометкой.
         const ev = profiles.sessionEvidence(job.sessionId);
-        c.reportedModel = ev?.model || null;
+        // Журнал dsh подтверждает маршрут. Не смешивать с декларацией модели ответа.
+        c.routeModel = ev?.model || null;
         c.modelEvidence = ev?.evidence || null;
-        c.modelConfirmed = !!c.reportedModel && c.reportedModel === job.launchModel;
+        c.routeModelConfirmed = !!c.routeModel && c.routeModel === job.launchModel;
+        c.reportedModel = null;
+        c.modelConfirmed = false;
         c.provenance = provenance.forJob(job, 'deepseek');
         c.finishedAt = new Date().toISOString();
         c.exitCode = code;
@@ -291,7 +307,8 @@ async function execute(job, folderLock) {
             const line = diag.split(/\r?\n/).find(l => q.balanceExhausted(l)) || '';
             const provider = q.providerLine(line);
             c.error = 'На счёте DeepSeek нет денег' + (provider ? ' (' + provider + ')' : '') + '. Пополните счёт и повторите с force: true или отдайте работу другой семье.';
-            c.errorKind = 'balance'; c.quotaReason = 'balance'; c.retryKind = 'quota'; c.lastQuotaAt = new Date().toISOString();
+            routeFailure.record(c, routeFailure.make('no_money'));
+            c.quotaReason = 'balance'; c.retryKind = 'quota';
           } else if (q.quotaExhausted(diag)) {
             const provider = q.providerLine(errors || error);
             c.error = 'Лимит DeepSeek исчерпан (подписочная квота)' + (provider ? ' (' + provider + ')' : '') + '. Повторите позже или отдайте работу другой семье.';
@@ -375,8 +392,8 @@ async function execute(job, folderLock) {
     }));
     child.stderr.on('data', guarded((d) => (errors = (errors + d).slice(-6000))));
     child.stdin.on('error', () => {});
-    child.on('error', guarded((e) => finish(null, e.message)));
-    child.on('close', guarded((code) => finish(code)));
+    child.on('error', guarded((e) => finish(null, e.message, true)));
+    child.on('close', guarded((code, signal) => finish(code, null, false, signal)));
     await mutate(job.id, (c) => { c.childPid = child.pid; c.childStartedAt = new Date().toISOString(); });
     if (done) return;
     // team-v48 «нет срока»: три случая остатка (см. codex/index.js). null → таймер не создаётся.
@@ -392,7 +409,7 @@ async function execute(job, folderLock) {
     }), 200);
     child.stdin.end(require('../../common/prompt-order').build(job)); // cache-622 М1: шапка → материал → вложения → задача
   } catch (e) {
-    await finish(null, e.message);
+    await finish(null, e.message, true);
   }
 }
 async function stop(id, reason = 'cancel') {
@@ -446,13 +463,17 @@ async function send(a) {
   const support = require('../../common/brief-support');
   const extra = support.text(support.support(a.folder, a.opora));
   if (extra) a.text = (a.text || '') + extra;
-  if (!currentBinary() && !access.guest()) throw Error('Исполнитель DeepSeek не найден. Укажите DSH_PATH.');
+  if (!currentBinary() && !access.guest()) throw require('../../common/route-failure').error('launch', 'Исполнитель DeepSeek не найден. Укажите DSH_PATH.');
   if (closing) throw Error('Сервер останавливается.');
   // team-v63 (п.5): действующая отметка «лимит исчерпан» (меньше 10 минут, без позднего успеха) — не запускаем CLI; force — всегда.
   // team-v63 (п.19): продолжение (continue_id) при свежей отметке — тот же быстрый отказ (кроме force).
   if (a.force !== true && !access.guest()) {
     const qm = require('../../common/quota-mark').blocked(list());
-    if (qm.blocked) return reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('DeepSeek', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.');
+    if (qm.blocked) {
+      const failure = require('../../common/route-failure');
+      return { ...reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('DeepSeek', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.'),
+        _meta: { routeFailure: failure.make(qm.kind === 'balance' ? 'no_money' : 'quota', undefined, qm.reset) } };
+    }
   }
   // team-v63 (п.1/п.16): вложения читаются сейчас; гостю без полного доступа — только из его папки поручения.
   const _att = require('../../common/attachments');
@@ -505,15 +526,15 @@ async function send(a) {
     // Профиль назначается до ворот этапа: для проверки сохраняется most-review при любой модели.
     a.profile = profiles.profileName({ role: a.role, write: a.write, fullAccessApplied: fullAccessAllowed({ fullAccess: a.full_access === true, write: a.write, role: a.role, from: access.client() }) });
     const mc = require('../../common/model-choice');
+    await require('../../common/stage-gate').prepareJob(a, 'deepseek');
     const dsChoice = mc.choose('deepseek', a);
     const inherited = prior?.launchModel ?? prior?.model;
-    // cache-622 (уровни): проверка высокого уровня (review_high) — deepseek-v4-pro по таблице; продолжение держит модель сеанса.
+    // Высокая проверка берёт модель из таблицы. Продолжение без явного выбора держит модель сеанса.
     a.model ??= dsChoice.byLevel ? dsChoice.model : inherited ?? (dsChoice.class === 'review_high' && dsChoice.model ? dsChoice.model : profiles.profileModel(a.profile, params));
     if (!/^[a-z0-9][a-z0-9._:/-]*$/i.test(a.model)) throw Error('Недопустимая модель DeepSeek.');
     const modelChoiceLine = mc.line('deepseek', { ...dsChoice, model: a.model }, dsChoice.named, a.model);
     if (!access.guest() && restartServer) restartHold.assertAdmitted(stateDir, restartServer, { early: true });
     if (a.role === 'проверка' && !access.guest() && !process.env.MOST_DSH_NO_PROFILES) await require('../../common/dsh-probe').ensure().catch(logFailure);
-    await require('../../common/stage-gate').prepareJob(a, 'deepseek');
     const chainFields = require('../../common/job-chain').fields(a);
     const dl = require('../../common/chain-deadline').applyDeadline(chainFields, access.client(), 'deepseek');
     if (dl.error) throw Error(dl.error);
@@ -574,9 +595,11 @@ async function send(a) {
   }
 }
 async function queue() {
-  if (access.guest() || !currentBinary() || scanning || closing) return;
+  if (access.guest() || scanning || closing) return;
   scanning = true;
   try {
+    if (!currentBinary()) await reroute.unavailableQueue(list(), mutate);
+    if (!currentBinary()) return;
     await require('../../common/progress').longRunning('DeepSeek', list(), mutate);
     for (const j of list()) {
       if (['queued', 'waiting_quota'].includes(j.status) && require('../../common/chain-deadline').parentTerminal(j)) {
@@ -609,7 +632,7 @@ async function queue() {
       let folderLock = null;
       try {
         if (j.write) {
-          folderLock = await writeLock.acquire(j.folder, { jobId: j.id });
+          folderLock = await writeLock.acquire(j.folder, { jobId: j.id, routeId: j.routeId });
           if (!folderLock.ok) { folderLock = null; continue; }
           const fref = writeFolder.refusal(j.folder, { client: j.from, guest: j.from !== 'claude', fullAccess: fullAccessAllowed(j), owner: j.ownerLabel });
           if (fref) {
@@ -644,8 +667,8 @@ async function queue() {
 }
 const server = new McpServer({ name: 'deepseek', version: VERSION }, require('../../common/server-instructions').options('deepseek'));
 function register(name, title, description, inputSchema, fn) {
-  if (!access.offered('deepseek', name)) return;
-  server.registerTool(name, { title, description, inputSchema: require('../../common/schema').compatible(inputSchema) }, async (a) => {
+  if (name === 'deepseek_send') inputSchema.reroute = z.boolean().optional();
+  const run = reroute.declare('deepseek', name, inputSchema, async a => {
     try {
       // team-v62 (взгляд участников): обработчику нужно перенесённое состояние — дождёмся конца первичной миграции (с
       // пределом). initialize/tools/list сюда не попадают. По превышении — понятный текст с предложением повторить.
@@ -660,9 +683,11 @@ function register(name, title, description, inputSchema, fn) {
     } catch (e) {
       let j = { id: a.id, status: 'failed' };
       try { if (a.id) j = { ...load(a.id), status: 'failed' }; } catch {}
-      return reply(j, 'Ошибка: ' + require('../../common/errors').errorText(e), 'Исправьте причину и повторите запрос.', true);
+      return require('../../common/route-failure').attach(reply(j, 'Ошибка: ' + require('../../common/errors').errorText(e), 'Исправьте причину и повторите запрос.', true), e);
     }
   });
+  if (access.offered('deepseek', name))
+    server.registerTool(name, { title, description, inputSchema: require('../../common/schema').compatible(inputSchema) }, run);
 }
 register('deepseek_send', 'Поручить DeepSeek', 'Начать отдельное поручение DeepSeek (headless dsh).', {
   folder: z.string().optional().describe('Абсолютная папка проекта; для роли «совет»/«текст» без записи необязательна — мост берёт служебную папку.'),
@@ -688,8 +713,8 @@ register('deepseek_result', 'Результат DeepSeek', 'Получить с�
   from_char: z.number().int().min(0).default(0).describe('Начальный символ.'),
 }, async ({ id, wait_sec, from_char }) => {
   const end = Date.now() + wait_sec * 1000;
-  let j = await normalized(id);
-  while (j.status === 'running' && Date.now() < end) { await sleep(100); j = await normalized(id); }
+  let j = await normalized(id, true);
+  while (j.status === 'running' && Date.now() < end) { await sleep(100); j = await normalized(id, true); }
   // team-v56 Л2 (ревью круг 5, М1; круг 6): если готовый результат этого поручения-потомка выдаётся его родителю (parentJob ==
   // текущее поручение вызывающего), фиксируем в карточке потомка факт выдачи (кому/когда/sha) — доказуемый след получения
   // результата для приёмки Kimi. Отметку строим по тому же снимку j и from_char, что уходят в view (иначе гонка снимок/карточка
@@ -729,8 +754,19 @@ async function shutdown() {
   while (active.size && Date.now() < end) await sleep(100);
   process.exit(0);
 }
-(async () => {
+let embedded;
+function routeInit() {
+  return embedded ||= reroute.embeddedRestart('deepseek').then(value => {
+    restartServer = value;
+    if (value) {
+      void queue().catch(logFailure);
+      setInterval(guarded(queue), Math.min(30000, Number(process.env.MOST_QUEUE_TICK_MS || 1000))).unref();
+    }
+  });
+}
+async function start() {
   restartServer = access.guest() ? null : restartHold.serverAsync(stateDir, 'deepseek');
+  reroute.bind('deepseek', restartServer);
   process.stdin.on('close', guarded(shutdown));
   const owner = await locks.startOwner({ version: VERSION, file: __filename });
   if (!owner.ok) throw Error('Не удалось открыть канал владельца.');
@@ -756,4 +792,6 @@ async function shutdown() {
       setInterval(guarded(queue), Math.min(30000, Number(process.env.MOST_QUEUE_TICK_MS || 1000))).unref();
     }
   })().catch(logFailure);
-})().catch((e) => { logFailure(e); process.exit(1); });
+}
+if (require.main === module) start().catch(e => { logFailure(e); process.exit(1); });
+module.exports = { routeInit, start };

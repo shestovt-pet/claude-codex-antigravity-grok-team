@@ -66,7 +66,7 @@ async function probeTreeKill() {
 
 async function startBridge(extraEnv) {
   const env = Object.assign({}, process.env, {
-    NODE_ENV: "test", AGY_PATH: FAKE, MOST_STATE_DIR: STATE, MOST_JOURNAL: JOURNAL, MOST_HEARTBEAT_MS: "500",
+    NODE_ENV: "test", AGY_PATH: FAKE, MOST_STATE_DIR: STATE, MOST_JOURNAL: JOURNAL, MOST_HEARTBEAT_MS: "500", FAKE_AGY_EXTRA_MODELS: "1",
   }, extraEnv || {});
   const transport = new StdioClientTransport({ command: process.execPath, args: [INDEX], env, stderr: "pipe" });
   const client = new Client({ name: "most-test", version: "1.0.0" });
@@ -113,6 +113,23 @@ test("здоровье", async () => {
   ok(!r.isError && r.text.includes('Мост ' + require('../package.json').version), "текущая версия в antigravity_status", r.text);
   ok(/gemini-test-high/.test(r.text), "список моделей", r.text);
   ok(/fake-agy 9\.9\.9/.test(r.text), "версия agy", r.text);
+});
+test("выбор Antigravity для текста, простого вопроса и явного назначения", async () => {
+  for (const [args, model] of [
+    [{ task: '2+2?', mode: 'text' }, 'gemini-4-hydrogen-low'],
+    [{ task: 'Глава', mode: 'text', role: 'текст', level: 'fast' }, 'gemini-4-neon-low'],
+    [{ task: 'Глава', mode: 'text', role: 'текст', level: 'normal' }, 'gemini-4-neon-high'],
+    [{ task: 'Глава', mode: 'text', role: 'текст', level: 'strong' }, 'gemini-4-neon-high'],
+    [{ task: 'Глава', mode: 'text', role: 'текст', model: 'gemini-test-high' }, 'gemini-test-high'],
+    [{ task: 'Глава', mode: 'text', role: 'текст', effort: 'medium' }, 'gemini-4-neon-medium'],
+  ]) {
+    const sent = await poruchit(B, { ...args, folder: project(), reroute: false });
+    if (!sent.id) throw Error(sent.r.text);
+    const result = await waitDone(B, sent.id);
+    const card = JSON.parse(fs.readFileSync(path.join(STATE, 'jobs', sent.id, 'card.json'), 'utf8'));
+    if (args.role === 'текст') ok(card.argonRequired === true, 'сохранена политика литературного текста', result.text);
+    ok(card.status === 'done' && card.modelId === model, 'выбрана ' + model, result.text);
+  }
 });
 
 test("правка всего файла: BOM и CRLF сохраняются, повторный перенос запрещён", async () => {
@@ -439,9 +456,13 @@ test("владелец погиб: задание потеряно; при со�
   // жёстко убиваем процесс моста через его дескриптор (без штатного shutdown)
   B3.transport._process.kill("SIGKILL");
   await sleep(1500);
-  const it = await call(B, "antigravity_result", { id: id, wait_sec: 0 });
-  ok(/ПОТЕРЯНО/.test(it.text), "задание погибшего владельца — потеряно", it.text);
   const orphan = Number(fs.existsSync(pidFile) ? fs.readFileSync(pidFile, "utf8") : 0);
+  const it = await call(B, "antigravity_result", { id: id, wait_sec: 10 });
+  if (orphan && pidAlive(orphan)) {
+    ok(/ПОТЕРЯНО/.test(it.text), "смерть только владельца помечает задание потерянным", it.text);
+  } else {
+    ok(/процесс исполнителя завершился без ответа/.test(it.text), "гибель исполнителя вызывает переброску", it.text);
+  }
   if (orphan && pidAlive(orphan)) hardKill(orphan);
   const again = await poruchit(B, { folder: dir, file: path.join(dir, "q.txt"), task: "[[FAKE:replace:т=>Т]]" });
   ok(again.id, "папка освобождена от замка погибшего владельца", again.r.text);

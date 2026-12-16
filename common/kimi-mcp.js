@@ -23,7 +23,7 @@ const RECIPIENTS = Object.freeze({
   codex: peer('codex'),
   antigravity: peer('antigravity'),
   deepseek: peer('deepseek'),
-  team: ['team_ask', 'team_ask_result', 'team_status', 'team_rules', 'team_work'],
+  team: ['team_ask', 'team_ask_result', 'team_status', 'team_rules', 'team_work', 'team_send', 'team_result', 'team_cancel'],
 });
 
 // Политика MCP поручения: «проверка» — none всегда; иначе project только при включённой у места способности sends.
@@ -55,10 +55,14 @@ function mcpEnv(newJobId, { root, state, tempFolder }) {
 }
 
 // Одна запись сервера: абсолютный node (command), абсолютный entrypoint (argv-массив), точная среда. Относительных путей нет.
-function serverEntry(name, { node, serversDir, env }) {
+function serverEntry(name, { node, serversDir, env, profileTools = [] }) {
+  const enabledTools = RECIPIENTS[name].filter(tool => profileTools.includes('mcp__' + name + '__' + tool));
+  if (!enabledTools.length) return null;
   const entry = path.join(serversDir, name, 'index.js');
   if (!path.isAbsolute(node) || !path.isAbsolute(entry)) throw Error('kimi-mcp: нужны абсолютные node и entrypoint сервера ' + name + '.');
-  return { command: node, args: [entry], env };
+  // CLI 2.7.2 объявляет динамические схемы через select_tools только при deferred=true.
+  // Холодное чтение карточек в пяти процессах занимало больше штатных 30 секунд.
+  return { command: node, args: [entry], env, deferred: true, enabledTools, startupTimeoutMs: 120000, toolTimeoutMs: 180000 };
 }
 
 // Собирает конфиг проектного MCP для совет/текст. Для «проверки» и выключенного sends возвращает { policy:'none' }.
@@ -67,15 +71,22 @@ function serverEntry(name, { node, serversDir, env }) {
 function build({ job = {}, sends = false, newJobId, executionFolder, serversDir, node = process.execPath, root, state, tempFolder, servers }) {
   const pol = policy(job, sends);
   if (pol === 'none') return { policy: 'none', trust: {}, tools: [] };
-  const names = (servers && servers.length ? servers : Object.keys(RECIPIENTS)).filter(n => RECIPIENTS[n]);
+  const names = (servers && servers.length ? servers : Object.keys(RECIPIENTS)).filter(n => Object.hasOwn(RECIPIENTS, n));
   if (!names.length) throw Error('kimi-mcp: нет доступных получателей исходящих Kimi.');
   const env = mcpEnv(newJobId, { root, state, tempFolder });
   const mcpServers = {};
-  for (const name of names) mcpServers[name] = serverEntry(name, { node, serversDir, env });
+  // Продолжение использует исходный профиль CLI. Реестр не может расширить его задним числом.
+  const allowed = Array.isArray(job.profileTools) ? job.profileTools : job.sessionId ? [] : profileTools(names);
+  const tools = profileTools(names).filter(tool => allowed.includes(tool));
+  for (const name of names) {
+    const entry = serverEntry(name, { node, serversDir, env, profileTools: tools });
+    if (entry) mcpServers[name] = entry;
+  }
+  if (!tools.length) return { policy: 'none', trust: {}, tools: [] };
   const content = { mcpServers };
   const relFile = path.join('.kimi-code', 'mcp.json');
-  return { policy: 'project', content, relFile, env, tools: profileTools(names),
-    trust: { [TRUST_VAR]: '1' }, servers: names };
+  return { policy: 'project', content, relFile, env, tools,
+    trust: { [TRUST_VAR]: '1', KIMI_CODE_EXPERIMENTAL_TOOL_SELECT: '1' }, servers: Object.keys(mcpServers) };
 }
 
 // Проверяет, что в служебной папке нет постороннего MCP-сервера сверх собственного манифеста. Любая чужая запись — отказ.

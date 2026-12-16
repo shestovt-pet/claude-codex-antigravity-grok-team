@@ -231,7 +231,12 @@ function senderRunner(stateDir, S, opts = {}) {
     if (card && CANCEL_CONFIRMED.includes(card.status)) return { confirmed: true, status: card.status, id };
     // team-v63 (п.5): мёртвое подключение к серверу участника — поднять новое и отменить через него.
     const conn = connRecs.get(m); if (conn && conn.dead) { clients.delete(m); connRecs.delete(m); }
-    try { const { client } = await clientFor(m); await client.callTool({ name: cancelTool(m), arguments: { id } }, undefined, { timeout: 120000 }); } catch {}
+    let cancelError;
+    try {
+      const { client } = await clientFor(m);
+      const result = await client.callTool({ name: cancelTool(m), arguments: { id } }, undefined, { timeout: 120000 });
+      if (result?.isError) cancelError = firstLine(textOf(result));
+    } catch (e) { cancelError = e.message; }
     const confirmMs = Number(copts.confirmMs) || Number(opts.cancelConfirmMs) || Number(process.env.MOST_SCENARIO_CANCEL_MS) ||
       (S && S.scenario && Number(S.scenario.cancelConfirmMs)) || 60000;
     const end = Date.now() + confirmMs;
@@ -241,7 +246,7 @@ function senderRunner(stateDir, S, opts = {}) {
       if (CANCEL_CONFIRMED.includes(card.status)) return { confirmed: true, status: card.status, id };
       let os = 'unknown'; try { os = await require('./locks').ownerState(card.owner, stateDir); } catch {}
       if (require('./live-jobs').effectiveStatus(card, os) === 'lost') return { confirmed: true, status: 'lost', id }; // осиротело — исполнения нет
-      if (Date.now() >= end) return { confirmed: false, status: card.status, id };
+      if (Date.now() >= end) return { confirmed: false, status: card.status, id, reason: cancelError };
       await new Promise(z => setTimeout(z, 200));
     }
   }
@@ -290,4 +295,35 @@ async function awaitServerReady(stateDir, pid, ms = 60000) {
   }
 }
 
-module.exports = { senderRunner };
+function routedRunner(stateDir, S) {
+  const route = require('./reroute'), legacy = senderRunner(stateDir, S);
+  const origin = { scenario: S.id, scenarioBy: S.by, principal: S.principal };
+  return {
+    managedRoutes: true,
+    start(spec) {
+      if (spec.notStopped && !spec.notStopped()) return { stopped: true };
+      return route.send('scenario', spec.member, {
+        folder: S.folder, task: spec.task, role: spec.role, level: spec.level, files: spec.files,
+        continue_id: spec.continueId || undefined, request_id: spec.requestId, force: spec.force, reroute: spec.reroute,
+      }, { background: true, scenario: { ...origin, scenarioKey: spec.key }, canStart: spec.notStopped, restoring: spec.resuming })
+        .then(jobId => jobId ? { jobId } : { stopped: true });
+    },
+    poll(id) { return /^[a-f0-9]{64}$/.test(id || '') ? route.poll(id) : legacy.poll(id); },
+    async cancel(spec, member) {
+      const handle = typeof spec === 'string' ? spec : spec.jobId;
+      if (handle && !/^[a-f0-9]{64}$/.test(handle))
+        return legacy.cancel(handle.includes(':') ? spec : { member, jobId: handle }, member);
+      const id = await route.cancelScenario(origin, spec, member);
+      if (!id) return legacy.cancel(spec, member);
+      const end = Date.now() + (Number(S.scenario?.cancelConfirmMs) || 60000);
+      for (;;) {
+        const status = route.scenarioStopState(id);
+        if (status.confirmed || Date.now() >= end) return { ...status, id };
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    },
+    close: legacy.close,
+  };
+}
+
+module.exports = { senderRunner, routedRunner };

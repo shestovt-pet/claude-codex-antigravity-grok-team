@@ -124,7 +124,13 @@ test('Р1: исполнитель сохраняет переключение р
   assert.equal(restart, 1); assert.equal(read(file).status, 'отказ');
 });
 test('Р1: CLI --result ведёт шаги операции и сохраняет успешный итог', async () => {
-  const fixture = require('./fixtures/team-v43/fixture'), release = fixture.release(RUN);
+  const fixture = require('./fixtures/team-v43/fixture');
+  // Здесь configure подставлена: макет выпуска готовим без публикации ролей в общем реестре набора.
+  const registry = require('../common/members-store').create(path.join(RUN, 'state'));
+  registry.read();
+  const before = registry.history();
+  const release = fixture.release(RUN, 'a'.repeat(40), { installed: false });
+  assert.deepEqual(registry.history(), before);
   const result = fixture.operation(RUN, release, 'cli-result');
   await require(path.join(release, 'tools/deploy.js')).main(['--root', RUN, '--config-only', '--release', release, '--config', 'a.json', '--result', result], { configure: async () => 'настроено', print: () => {} });
   assert.equal(read(result).status, 'завершено');
@@ -357,7 +363,7 @@ test('Р4 Р8: полный ответ краткой сводки уклады�
 test('Д3 Д5 Д6 Д7 Д8: собственные тексты, версия и уроки', () => {
   const root = path.resolve(__dirname, '..');
   assert.deepEqual(require('./interface-texts').inspect(root), []);
-  assert.equal(require('../package.json').version, '0.5.9');
+  assert.equal(require('../package.json').version, '0.5.10');
   const lessons = fs.readFileSync(path.join(root, 'lessons.md'), 'utf8');
   for (let n = 28; n <= 32; n++) { const section = lessons.split('## ' + n + '.')[1]?.split('\n## ')[0]; assert(section?.includes('Где закрыто:') && section.includes('Проверка')); }
   assert.match(fs.readFileSync(path.join(root, 'rules/common.md'), 'utf8'), /уже созданных изменений/);

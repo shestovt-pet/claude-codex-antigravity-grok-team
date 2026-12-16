@@ -18,7 +18,7 @@ process.env.MOST_REPO_ROOT = RUN;
 fs.mkdirSync(path.join(RUN, 'works'));
 fs.writeFileSync(path.join(RUN, 'works/bridge.json'), JSON.stringify({name:'bridge', revision:1,
   goal:'Проверка', done_criteria:'Проверено', next_step:'Проверка', reminders:[],
-  stages:['Ревью', 'Код'].map(title => ({title,weight:50,state:'идёт',accept_criteria:'Проверено'}))}));
+  stages:['Ревью', 'Код'].map(title => ({title,version:'v1',weight:50,state:'идёт',accept_criteria:'Проверено'}))}));
 const q = require('../common/quota'),
   { format } = require('../common/format'),
   states = require('../common/states'),
@@ -69,7 +69,7 @@ async function start(kind, extra = {}) {
   return b;
 }
 async function call(b, name, args = {}) {
-  const r = await b.client.callTool({ name, arguments: args }, undefined, { timeout: 60000 });
+  const r = await b.client.callTool({ name, arguments: name.endsWith('_send') ? { reroute: false, ...args } : args }, undefined, { timeout: 60000 });
   return { text: r.content.map((c) => c.text || '').join('\n'), error: r.isError };
 }
 function id(r) {
@@ -83,10 +83,47 @@ async function result(b, j, predicate = /ОТВЕТ ПОЛУЧЕН|НЕ УДАЛ
   const end = Date.now() + ms;
   do {
     r = await call(b, b.kind + '_result', { id: j, wait_sec: 0, ...(b.kind === 'antigravity' ? { full: true } : {}) });
-    if (predicate.test(r.text.split('\n')[0])) return r;
+    const lines = r.text.split('\n');
+    const header = lines.find(line => /^(?:Codex|Antigravity) · поручение /.test(line));
+    if (predicate.test(header || lines[0])) return r;
     await sleep(80);
   } while (Date.now() < end);
   throw Error('Не дождались ' + j + ': ' + r.text + '\n' + b.errors);
+}
+function quotaFile(b, job) {
+  const state = b.state || env.MOST_STATE_DIR;
+  return b.kind === 'codex' ? path.join(state, 'codex-jobs', job + '.json') : path.join(state, 'jobs', job, 'card.json');
+}
+async function quotaFailure(b, args, state = env.MOST_STATE_DIR) {
+  const requestId = require('node:crypto').randomUUID();
+  const out = await call(b, b.kind + '_send', { ...args, request_id: requestId });
+  const folder = path.join(state, b.kind === 'codex' ? 'codex-jobs' : 'jobs');
+  const job = out.text.match(/Номер поручения: ([\w-]+)/)?.[1] ||
+    fs.readdirSync(folder).map(n => n.replace(/\.json$/, '')).find(candidate => {
+      try {
+        return JSON.parse(fs.readFileSync(quotaFile({ ...b, state }, candidate), 'utf8')).requestId === requestId;
+      } catch { return false; }
+    });
+  assert(job, out.text);
+  const file = quotaFile({ ...b, state }, job);
+  const deadline = Date.now() + 10000;
+  let card;
+  do {
+    card = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (card.status === 'failed' && card.routeFailure?.kind === 'quota') break;
+    await sleep(80);
+  } while (Date.now() < deadline);
+  assert.equal(card.status, 'failed');
+  assert.equal(card.routeFailure.kind, 'quota');
+  assert.equal(card.quotaAttempts || 0, 0);
+  assert.equal(card.nextAttemptAt ?? null, null);
+  const answer = await call(b, b.kind + '_result', { id: job, wait_sec: 2 });
+  assert.match(answer.text, /никто не доступен: .*лимит исчерпан/);
+  return { job, file, card };
+}
+function oldQuotaCard({ file, card }, when) {
+  const { routeId, routeOriginalId, routeProof, routeFailure, reroute, errorKind, ...old } = card;
+  fs.writeFileSync(file, JSON.stringify({ ...old, status: 'waiting_quota', nextAttemptAt: when }));
 }
 function project() {
   // team-v46 п.5а: пишущие поручения получают папку только вне корня связки, его клонов и релизов.
@@ -155,6 +192,7 @@ async function test(name, fn) {
     const context = {
       file: () => '/virtual/card.json',
       randomUUID: () => 'temp',
+      reroute: { tag() {} },
       fs: {
         openSync: () => 1,
         writeFileSync: () => {},
@@ -294,7 +332,7 @@ async function test(name, fn) {
   await test('Codex: CLI по указанному пути отсутствует', async () => {
     const b = await start('codex', { CODEX_PATH: path.join(RUN, 'absent.exe') });
     const r = await call(b, 'codex_send', { folder: project(), task: 'OK' });
-    ok(r.error && r.text.includes('Исполнитель Codex не найден'), 'понятный отказ до spawn');
+    ok(r.error && r.text === 'никто не доступен: codex — исполнитель не запустился', 'понятный отказ до spawn');
   });
   await test('Codex: повторы чтения, таймер, ожидание результата и очередь', async () => {
     const control = path.join(RUN, 'read-fault.json'),
@@ -330,20 +368,24 @@ async function test(name, fn) {
     ok(bad.error, 'устойчивый сбой возвращает ошибку инструмента');
     fault(j, 0);
     ok((await call(b, 'codex_result', { id: j })).text.includes('ОТВЕТ ПОЛУЧЕН'), 'сервер доступен после ошибки');
-    const queued = await call(b, 'codex_send', { folder: project(), task: 'QUOTA' });
-    await result(b, id(queued), /ЖДЁТ КВОТУ/);
-    fault(id(queued), 3, 'EBUSY', 'list');
+    const queued = await quotaFailure(b, { folder: project(), task: 'QUOTA' }, state);
+    oldQuotaCard(queued, new Date(Date.now() + 700).toISOString());
+    fault(queued.job, 3, 'EBUSY', 'list');
     await sleep(2500);
     ok(JSON.parse(fs.readFileSync(control, 'utf8')).count === 0, 'очередь перечитала занятую карточку');
-    ok((await result(b, id(queued), /ОТВЕТ ПОЛУЧЕН/)).text.includes('ПРОДОЛЖЕНО'), 'очередь продолжает работу');
+    ok((await result(b, queued.job, /ОТВЕТ ПОЛУЧЕН/)).text.includes('ПРОДОЛЖЕНО'), 'очередь поднимает прежнюю карточку без маршрута');
   });
 
   await test('вердикты, text, этап, cwd Antigravity', async () => {
-    for (const verdict of ['ПРИНЯТО', 'НЕ ПРИНЯТО: 2 замечания']) {
+    for (const [version, verdict] of [['v1', 'ПРИНЯТО'], ['v2', 'НЕ ПРИНЯТО: 2 замечания']]) {
+      const file = path.join(RUN, 'works', 'bridge.json');
+      const work = JSON.parse(fs.readFileSync(file, 'utf8'));
+      work.stages.find(s => s.title === 'Ревью').version = version;
+      fs.writeFileSync(file, JSON.stringify(work));
       const folder = project();
       const r = await call(a, 'antigravity_send', {
         folder,
-        task: '[[FAKE:literal:' + Buffer.from(verdict).toString('base64') + ']]',
+        task: '[[FAKE:literal:' + Buffer.from(verdict).toString('base64') + ']]\nversion: ' + version,
         text: 'Проверить',
         stage: 'Ревью',
         work: 'bridge',
@@ -358,19 +400,17 @@ async function test(name, fn) {
       ok(log.includes(JSON.stringify(folder).slice(1, -1)), 'cwd проекта');
     }
   });
-  await test('Antigravity: цитата, квота и 12 проб', async () => {
+  await test('Antigravity: цитата, отказ по квоте и блокировка повторной отправки', async () => {
     let r = await call(a, 'antigravity_send', {
       folder: project(),
       task: '[[FAKE:literal:' + Buffer.from('Цитата: quota exceeded RESOURCE_EXHAUSTED').toString('base64') + ']]',
       mode: 'text',
     });
     ok((await result(a, id(r))).text.includes('ОТВЕТ ПОЛУЧЕН'), 'цитата не ошибка');
-    r = await call(a, 'antigravity_send', { folder: project(), task: '[[FAKE:quota]]' });
-    const j = id(r);
-    const done = await result(a, j, /НЕ УДАЛОСЬ/, 60000);
-    ok(done.text.includes('исчерпаны 12 попыток восстановления'), '12 восстановлений');
-    const card = JSON.parse(fs.readFileSync(path.join(env.MOST_STATE_DIR, 'jobs', j, 'card.json'), 'utf8'));
-    ok(card.quotaAttempts === 12, 'счётчик 12');
+    const q = await quotaFailure(a, { folder: project(), task: '[[FAKE:quota]]' });
+    const blocked = await call(a, 'antigravity_send', { folder: project(), task: 'Следующее поручение' });
+    ok(blocked.error && blocked.text === 'никто не доступен: antigravity — лимит исчерпан', 'быстрый отказ до сброса');
+    fs.writeFileSync(q.file, JSON.stringify({ ...q.card, archived: true }));
   });
   await test('Antigravity: временный 429', async () => {
     const r = await call(a, 'antigravity_send', { folder: project(), task: '[[FAKE:transient]]' });
@@ -379,7 +419,7 @@ async function test(name, fn) {
   });
   await test('Codex: ответ, продолжение, страницы и архив', async () => {
     const folder = project();
-    const r = await call(c, 'codex_send', { folder, task: 'OK', text: 'материал', stage: 'Код', work: 'bridge', role: 'проверка' });
+    const r = await call(c, 'codex_send', { folder, task: 'OK\nversion: v1', text: 'материал', stage: 'Код', work: 'bridge', role: 'проверка' });
     const done = await result(c, id(r));
     ok(done.text.includes('ПРИНЯТО') && done.text.includes('Этап: Код (работа bridge)'), 'ответ/этап');
     const r2 = await call(c, 'codex_send', { folder, task: 'Продолжить', continue_id: id(r) });
@@ -416,45 +456,54 @@ async function test(name, fn) {
     await result(c2, id(read));
     await result(c, id(both.find((r) => !r.error)));
   });
-  await test('Codex: квота, resume и запись после квоты', async () => {
-    const r = await call(c, 'codex_send', { folder: project(), task: 'QUOTA' });
-    const done = await result(c, id(r), /ОТВЕТ ПОЛУЧЕН/);
-    ok(done.text.includes('ПРОДОЛЖЕНО'), 'автоматическое resume');
-    const folder = project(),
-      w = await call(c, 'codex_send', { folder, task: 'QUOTA', write: true });
-    ok((await result(c, id(w))).text.includes('НУЖНО РЕШЕНИЕ'), 'запись требует решения');
-    const card = JSON.parse(fs.readFileSync(path.join(env.MOST_STATE_DIR, 'codex-jobs', id(w) + '.json'), 'utf8'));
-    ok(card.quotaAttempts === 0, 'запись не повторяется');
-    const resumed = await call(c, 'codex_send', { folder, task: 'Продолжить', write: true, continue_id: id(w) });
+  await test('Codex: быстрый отказ по квоте и явное продолжение записи', async () => {
+    const read = await quotaFailure(c, { folder: project(), task: 'QUOTA' });
+    ok(read.card.status === 'failed', 'чтение не повторяется');
+    const folder = project(), write = await quotaFailure(c, { folder, task: 'QUOTA', write: true, force: true });
+    const resumed = await call(c, 'codex_send', { folder, task: 'Продолжить', write: true, continue_id: write.job, force: true });
     ok((await result(c, id(resumed))).text.includes('ИЗМЕНЕНИЯ УЖЕ ВНЕСЕНЫ'), 'явное продолжение записи');
     const quote = await call(c, 'codex_send', { folder: project(), task: 'QUOTE' });
     ok((await result(c, id(quote))).text.includes('ОТВЕТ ПОЛУЧЕН'), 'цитата не квота');
   });
-  await test('Codex: 12 проб', async () => {
-    const r = await call(c, 'codex_send', { folder: project(), task: 'QUOTA ALWAYS' });
-    ok(
-      (await result(c, id(r), /НЕ УДАЛОСЬ/, 60000)).text.includes('исчерпаны 12 попыток восстановления'),
-      'предел реальной очереди',
-    );
+  await test('Codex: при исчерпании квоты поручение по умолчанию исполняет Antigravity', async () => {
+    const state = path.join(RUN, 'codex-route-default');
+    const b = await start('codex', { MOST_STATE_DIR: state });
+    const r = await b.client.callTool({ name: 'codex_send', arguments: { folder: project(), task: 'QUOTA' } });
+    const original = id({ text: r.content.map(c => c.text).join('\n'), error: r.isError });
+    const done = await call(b, 'codex_result', { id: original, wait_sec: 20 });
+    assert(!done.error, done.text);
+    assert.match(done.text, /переброшено: codex → antigravity/);
+    assert.match(done.text, /Новый текст/);
+    const first = JSON.parse(fs.readFileSync(quotaFile({ ...b, state }, original), 'utf8'));
+    assert.equal(first.status, 'rerouted');
+    ok(first.routedTo.member === 'antigravity', 'путь по умолчанию дошёл до другого CLI');
+  });
+  await test('Codex: квота — одна попытка текущего поручения', async () => {
+    const before = fs.readFileSync(env.FAKE_CODEX_LOG, 'utf8').trim().split('\n').length;
+    const run = await quotaFailure(c, { folder: project(), task: 'QUOTA ALWAYS', force: true });
+    await sleep(700);
+    const after = fs.readFileSync(env.FAKE_CODEX_LOG, 'utf8').trim().split('\n').length;
+    ok(after === before + 1, 'по квоте запущена только одна попытка');
+    fs.writeFileSync(run.file, JSON.stringify({ ...run.card, archived: true }));
   });
   await test('отмена ожидания и перезапуск двух владельцев', async () => {
     const state = path.join(RUN, 'restart');
     const slow = { MOST_STATE_DIR: state, MOST_QUOTA_RETRY_MS: '2000' };
     const b = await start('codex', slow);
     const folder = project();
-    let r = await call(b, 'codex_send', { folder, task: 'QUOTA' });
-    await result(b, id(r), /ЖДЁТ КВОТУ/);
-    ok((await call(b, 'codex_cancel', { id: id(r) })).text.includes('ОТМЕНЕНО'), 'отмена ожидания');
-    r = await call(b, 'codex_send', { folder, task: 'QUOTA' });
-    await result(b, id(r), /ЖДЁТ КВОТУ/);
+    const first = await quotaFailure(b, { folder, task: 'QUOTA' }, state);
+    oldQuotaCard(first, new Date(Date.now() + 3600000).toISOString());
+    ok((await call(b, 'codex_cancel', { id: first.job })).text.includes('ОТМЕНЕНО'), 'отмена ранее поставленного ожидания');
+    const second = await quotaFailure(b, { folder, task: 'QUOTA', force: true }, state);
     await b.client.close();
-    const p = path.join(state, 'codex-jobs', id(r) + '.json'),
+    oldQuotaCard(second, new Date(0).toISOString());
+    const p = second.file,
       card = JSON.parse(fs.readFileSync(p, 'utf8'));
     card.nextAttemptAt = new Date(Date.now() - 1000).toISOString();
     card.owner = { pid: process.pid, instance: 'dead-reused-pid', startedAt: '2000-01-01' };
     fs.writeFileSync(p, JSON.stringify(card));
     const pair = await Promise.all([start('codex', slow), start('codex', slow)]);
-    const done = await result(pair[0], id(r), /ОТВЕТ ПОЛУЧЕН/);
+    const done = await result(pair[0], second.job, /ОТВЕТ ПОЛУЧЕН/);
     ok(done.text.includes('ПРОДОЛЖЕНО'), 'очередь поднята');
     const fresh = JSON.parse(fs.readFileSync(p, 'utf8'));
     ok(fresh.quotaAttempts === 1, 'нет двойного запуска');
@@ -491,13 +540,13 @@ async function test(name, fn) {
     const state = path.join(RUN, 'agy-restart'),
       e = { MOST_STATE_DIR: state, MOST_QUOTA_RETRY_MS: '10000' };
     const b = await start('antigravity', e);
-    const r = await call(b, 'antigravity_send', { folder: project(), task: '[[FAKE:quota]]' });
-    await result(b, id(r), /ЖДЁТ КВОТУ/);
-    ok((await call(b, 'antigravity_cancel', { id: id(r) })).text.includes('ОТМЕНЕНО'), 'отмена ожидания agy');
-    const r2 = await call(b, 'antigravity_send', { folder: project(), task: '[[FAKE:quota]]' });
-    await result(b, id(r2), /ЖДЁТ КВОТУ/);
+    const first = await quotaFailure(b, { folder: project(), task: '[[FAKE:quota]]' }, state);
+    oldQuotaCard(first, new Date(Date.now() + 3600000).toISOString());
+    ok((await call(b, 'antigravity_cancel', { id: first.job })).text.includes('ОТМЕНЕНО'), 'отмена прежнего ожидания agy');
+    const second = await quotaFailure(b, { folder: project(), task: '[[FAKE:quota]]' }, state);
     await b.client.close();
-    const p = path.join(state, 'jobs', id(r2), 'card.json'),
+    oldQuotaCard(second, new Date(0).toISOString());
+    const p = second.file,
       card = JSON.parse(fs.readFileSync(p, 'utf8'));
     card.nextAttemptAt = new Date(Date.now() - 1000).toISOString();
     card.owner = { pid: process.pid, instance: 'dead-agy' };
@@ -513,7 +562,7 @@ async function test(name, fn) {
       await sleep(40);
     } while (Date.now() < deadline);
     ok(after.quotaAttempts === 1, 'одна проба agy после перезапуска');
-    await call(pair[0], 'antigravity_cancel', { id: id(r2) });
+    await call(pair[0], 'antigravity_cancel', { id: second.job });
   });
   await test('ответ модели не переводится; вступление всё ещё распознаётся', async () => {
     const text = 'ПРИНЯТО\nmost_itog fayl poruchenie pravka';
@@ -541,7 +590,7 @@ async function test(name, fn) {
         childPid: 12345,
       }),
     );
-    const r = await call(c, 'codex_send', { folder, task: 'OK', write: true });
+    const r = await call(c, 'codex_send', { folder, task: 'OK', write: true, force: true });
     ok(r.error && r.text.includes('неподтверждённой'), 'запись заблокирована');
     const card = JSON.parse(fs.readFileSync(p, 'utf8'));
     ok(card.status === 'needs_decision', 'потеря владельца требует решения');
@@ -558,20 +607,24 @@ async function test(name, fn) {
     );
   });
   await test('Codex: отмена из другого процесса и таймаут записи', async () => {
-    const r = await call(c, 'codex_send', { folder: project(), task: 'SLOW' });
-    await sleep(200);
-    await call(c2, 'codex_cancel', { id: id(r) });
+    const r = await call(c, 'codex_send', { folder: project(), task: 'HANG', force: true });
+    const job = id(r), file = path.join(env.MOST_STATE_DIR, 'codex-jobs', job + '.json');
+    const spawnedBy = Date.now() + 10000;
+    while (!JSON.parse(fs.readFileSync(file, 'utf8')).childPid && Date.now() < spawnedBy) await sleep(50);
+    assert(JSON.parse(fs.readFileSync(file, 'utf8')).childPid, 'исполнитель запущен до запроса отмены');
+    const cancellation = await call(c2, 'codex_cancel', { id: job });
+    assert(!cancellation.error, cancellation.text);
     let card;
     const cancelLimit = Date.now() + 15000;
     do {
       await sleep(100);
-      card = JSON.parse(fs.readFileSync(path.join(env.MOST_STATE_DIR, 'codex-jobs', id(r) + '.json'), 'utf8'));
+      card = JSON.parse(fs.readFileSync(file, 'utf8'));
     } while (['running', 'cancelling'].includes(card.status) && Date.now() < cancelLimit);
     ok(['cancelled', 'stop_unconfirmed'].includes(card.status), 'межпроцессная отмена');
     // team-v48e §2.6: сроковый тумблер MOST_CODEX_TIMEOUT_MS удалён — срок не навязывается даже при выставленной переменной,
     // HANG не уходит в needs_decision по таймауту. Карточка без deadline; дождавшись старта, снимаем отменой.
     const b = await start('codex', { MOST_CODEX_TIMEOUT_MS: '150' });
-    const w = await call(b, 'codex_send', { folder: project(), task: 'HANG', write: true });
+    const w = await call(b, 'codex_send', { folder: project(), task: 'HANG', write: true, force: true });
     const readW = () => JSON.parse(fs.readFileSync(path.join(env.MOST_STATE_DIR, 'codex-jobs', id(w) + '.json'), 'utf8'));
     const startLimit = Date.now() + 10000;
     let wc;
@@ -591,11 +644,11 @@ async function test(name, fn) {
     const state = path.join(RUN, 'prune-quota');
     const e = { MOST_STATE_DIR: state, MOST_INPUT_DIR: path.join(state, 'input'), MOST_QUOTA_RETRY_MS: '3600000' };
     const b = await start('antigravity', e);
-    const r = await call(b, 'antigravity_send', { folder: project(), task: '[[FAKE:quota]] ' + 'материал '.repeat(4000) });
-    await result(b, id(r), /ЖДЁТ КВОТУ/);
+    const fixture = await quotaFailure(b, { folder: project(), task: '[[FAKE:quota]] ' + 'материал '.repeat(4000) }, state);
     await b.client.close();
+    oldQuotaCard(fixture, new Date(0).toISOString());
     const jobs = path.join(state, 'jobs'), inputs = path.join(state, 'input');
-    const file = path.join(jobs, id(r), 'card.json'), card = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const file = fixture.file, card = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert(card.retry.inputDir && card.poruchenieFile);
     const materials = fs.readdirSync(card.retry.inputDir).map(n => [n, fs.readFileSync(path.join(card.retry.inputDir, n))]);
     const old = new Date(Date.now() - 2 * 86400000), ancient = new Date(Date.now() - 31 * 86400000);
@@ -634,7 +687,7 @@ async function test(name, fn) {
     assert.equal(after.quotaAttempts, 1); assert.equal(after.status, 'waiting_quota');
     for (const [n, bytes] of materials) assert.deepEqual(fs.readFileSync(path.join(card.retry.inputDir, n)), bytes);
     ok(true, 'очистка сохраняет все незавершённые состояния и материалы повторного запуска');
-    await call(restarted, 'antigravity_cancel', { id: id(r) });
+    await call(restarted, 'antigravity_cancel', { id: fixture.job });
   });
   await test('Codex: исчезнувшая карточка не мешает очереди и статусу; мёртвый владелец', async () => {
     const state = path.join(RUN, 'codex-gone'), folder = project();
@@ -655,17 +708,17 @@ async function test(name, fn) {
       const c = JSON.parse(fs.readFileSync(path.join(dir, status + '-' + write + '.json'), 'utf8'));
       assert.equal(c.status, write ? 'needs_decision' : 'lost');
     }
-    const r = await call(b, 'codex_send', { folder, task: 'QUOTA', text: 'сохранённый материал' });
-    await result(b, id(r), /ЖДЁТ КВОТУ/);
+    const fixture = await quotaFailure(b, { folder, task: 'QUOTA', text: 'сохранённый материал' }, state);
     await b.client.close();
-    const file = path.join(dir, id(r) + '.json');
+    oldQuotaCard(fixture, new Date(0).toISOString());
+    const file = fixture.file;
     const card = JSON.parse(fs.readFileSync(file, 'utf8'));
     const old = new Date(Date.now() - 2 * 86400000);
     card.startedAt = old.toISOString(); card.nextAttemptAt = new Date(0).toISOString();
     card.owner = { instance: 'dead-aged-codex', pid: 1 };
     fs.writeFileSync(file, JSON.stringify(card)); fs.utimesSync(file, old, old); fs.utimesSync(card.textFile, old, old);
     const restarted = await start('codex', extra);
-    await result(restarted, id(r), /ОТВЕТ ПОЛУЧЕН/);
+    await result(restarted, fixture.job, /ОТВЕТ ПОЛУЧЕН/);
     assert.equal(fs.readFileSync(card.textFile, 'utf8'), 'сохранённый материал');
     ok(true, 'исчезнувшая карточка пропущена; очередь и normalized работают');
   });

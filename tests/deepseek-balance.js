@@ -66,33 +66,56 @@ const cardsDir = () => path.join(RUN, 'state', 'deepseek-jobs');
 const readCard = id => JSON.parse(fs.readFileSync(path.join(cardsDir(), id + '.json'), 'utf8'));
 async function finished(id) { let c; for (let i = 0; i < 150; i++) { c = readCard(id); if (!['queued', 'running'].includes(c.status)) return c; await sleep(100); } return c; }
 const plog = path.join(RUN, 'dsh.log');
+const registry = require('../common/members').store();
+registry.update(registry.read().rev, roster => {
+  roster.members.find(m => m.id === 'deepseek').roles.receives = true;
+}, { action: 'test', who: 'test', reason: 'Настоящий обработчик DeepSeek' }, { phase: 'B' });
 const calls = () => fs.existsSync(plog) ? fs.readFileSync(plog, 'utf8').trim().split('\n').filter(Boolean).length : 0;
 
 test('3 настоящий deepseek_send: «нет денег» → отметка; затем быстрый отказ без CLI; force после пополнения — успех и снятие', async () => {
   const s = await server('deepseek', { DSH_PATH: path.join(__dirname, 'fake-dsh.cmd'), MOST_DSH_NO_PROFILES: '1', FAKE_PROMPT_LOG: plog });
   try {
-    const r = await s.client.callTool({ name: 'deepseek_send', arguments: { folder: material, role: 'совет', task: 'ход игрока NO_MONEY' } });
-    const id = /Номер поручения: (\S+)/.exec(text(r))?.[1]; assert(id, text(r));
+    const r = await s.client.callTool({ name: 'deepseek_send', arguments: { reroute: false, folder: material, role: 'совет', task: 'ход игрока NO_MONEY' } });
+    const id = /Номер поручения: (\S+)/.exec(text(r))?.[1] || fs.readdirSync(cardsDir()).find(n => n.endsWith('.json')).slice(0, -5);
+    assert(id, text(r));
     const c = await finished(id);
     assert.equal(c.status, 'failed', JSON.stringify(c));
-    assert.equal(c.errorKind, 'balance'); assert.equal(c.quotaReason, 'balance'); assert.equal(c.retryKind, 'quota');
+    assert.equal(c.errorKind, 'no_money'); assert.equal(c.routeFailure.kind, 'no_money'); assert.equal(c.quotaReason, 'balance'); assert.equal(c.retryKind, 'quota');
     assert(Number.isFinite(Date.parse(c.lastQuotaAt)), 'свежая отметка времени');
     assert.match(c.error, /^На счёте DeepSeek нет денег \(dsh: ACCOUNT_QUOTA: Insufficient Balance/, c.error);
     assert(!/https?:|model listing/.test(c.error), 'в причине только строка отказа, без ссылок и шума: ' + c.error);
     assert.equal(calls(), 1);
     // Новое поручение без force — быстрый отказ, CLI не запускается, карточки нет.
     const before = fs.readdirSync(cardsDir()).length;
-    const r2 = await s.client.callTool({ name: 'deepseek_send', arguments: { folder: material, role: 'совет', task: 'обычная задача' } });
-    assert.match(text(r2), /На счёте DeepSeek нет денег/, text(r2));
-    assert.match(text(r2), /waiting_quota|Пополните счёт/, text(r2));
+    const r2 = await s.client.callTool({ name: 'deepseek_send', arguments: { reroute: false, folder: material, role: 'совет', task: 'обычная задача' } });
+    assert(r2.isError); assert.equal(text(r2), 'никто не доступен: deepseek — на счёте нет денег');
     assert.equal(calls(), 1, 'CLI не запускался'); assert.equal(fs.readdirSync(cardsDir()).length, before, 'карточки не появилось');
     // Пополнили счёт → force: true — настоящая попытка, успех снимает отметку.
-    const r3 = await s.client.callTool({ name: 'deepseek_send', arguments: { folder: material, role: 'совет', task: 'обычная задача', force: true } });
+    const r3 = await s.client.callTool({ name: 'deepseek_send', arguments: { reroute: false, folder: material, role: 'совет', task: 'обычная задача', force: true } });
     const id3 = /Номер поручения: (\S+)/.exec(text(r3))?.[1]; assert(id3, text(r3));
     assert.equal((await finished(id3)).status, 'done');
-    const r4 = await s.client.callTool({ name: 'deepseek_send', arguments: { folder: material, role: 'совет', task: 'ещё задача' } });
+    const r4 = await s.client.callTool({ name: 'deepseek_send', arguments: { reroute: false, folder: material, role: 'совет', task: 'ещё задача' } });
     const id4 = /Номер поручения: (\S+)/.exec(text(r4))?.[1]; assert(id4, 'после успеха отметка снята: ' + text(r4));
     assert.equal((await finished(id4)).status, 'done'); assert.equal(calls(), 3);
+  } finally { await s.close(); }
+});
+
+test('3 DeepSeek по умолчанию передаёт поручение без денег в Antigravity', async () => {
+  const s = await server('deepseek', { DSH_PATH: path.join(__dirname, 'fake-dsh.cmd'), MOST_DSH_NO_PROFILES: '1',
+    AGY_PATH: path.join(__dirname, 'fake-agy.js') });
+  try {
+    const sent = await s.client.callTool({ name: 'deepseek_send', arguments: { folder: material, task: 'NO_MONEY', force: true } });
+    assert(!sent.isError, text(sent));
+    const id = /Номер поручения: (\S+)/.exec(text(sent))?.[1];
+    assert(id, text(sent));
+    const done = await s.client.callTool({ name: 'deepseek_result', arguments: { id, wait_sec: 20 } });
+    assert(!done.isError, text(done));
+    assert.match(text(done), /переброшено: deepseek → antigravity/);
+    assert.match(text(done), /Новый текст/);
+    assert.equal(readCard(id).routeFailure.kind, 'no_money');
+    assert.equal(readCard(id).status, 'rerouted');
+    const first = readCard(id);
+    fs.writeFileSync(path.join(cardsDir(), id + '.json'), JSON.stringify({ ...first, lastQuotaAt: new Date(0).toISOString() }));
   } finally { await s.close(); }
 });
 

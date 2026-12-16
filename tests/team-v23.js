@@ -301,29 +301,45 @@ test('О11: model/effort в новом запуске, продолжении, �
     const b = await send({ continue_id: a.id }); await wait(b.id, 'done'); assert.equal(readJob(b.id).effort, 'low'); assert.equal(readJob(b.id).model, 'gpt-6');
     const c = await send({ continue_id: b.id, model: 'gpt-6:test', effort: 'high' }); await wait(c.id, 'done');
     const d = await send({}); await wait(d.id, 'done');
-    const q = await send({ task: 'QUOTA', model: 'gpt-6', effort: 'medium' }); await wait(q.id, 'waiting_quota');
-    const card = readJob(q.id); card.nextAttemptAt = new Date(0).toISOString(); json(path.join(jobs, q.id + '.json'), card);
-    for (let i = 0; i < 200 && fs.readFileSync(log, 'utf8').trim().split('\n').length < 6; i++) await new Promise(r => setTimeout(r, 50));
-    const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse); assert(rows.length >= 6);
-    for (const [i, model, effort] of [[0, 'gpt-6', 'low'], [1, 'gpt-6', 'low'], [2, 'gpt-6:test', 'high'], [4, 'gpt-6', 'medium'], [5, 'gpt-6', 'medium']]) {
+    const q = await call({ task: 'QUOTA', model: 'gpt-6', effort: 'medium', reroute: false });
+    const queued = fs.readdirSync(jobs).filter(n => n.endsWith('.json')).map(n => readJob(n.slice(0, -5)))
+      .find(j => j.task === 'QUOTA');
+    assert(queued, q.content[0].text);
+    await wait(queued.id, 'failed');
+    const quotaCard = readJob(queued.id);
+    assert.equal(quotaCard.status, 'failed');
+    assert.equal(quotaCard.routeFailure.kind, 'quota');
+    const refusal = await client.callTool({ name: 'codex_result', arguments: { id: quotaCard.id, wait_sec: 3 } });
+    assert(refusal.isError);
+    assert.match(refusal.content[0].text, /никто не доступен: codex — лимит исчерпан/);
+    await new Promise(r => setTimeout(r, 200));
+    const rows = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rows.length, 5);
+    for (const [i, model, effort] of [[0, 'gpt-6', 'low'], [1, 'gpt-6', 'low'], [2, 'gpt-6:test', 'high'], [4, 'gpt-6', 'medium']]) {
       assert.equal(rows[i].args[rows[i].args.indexOf('-m') + 1], model); assert(rows[i].args.includes('model_reasoning_effort="' + effort + '"'));
       assert.equal(rows[i].args[rows[i].args.indexOf('-s') + 1], 'read-only');
     }
-    assert(rows[1].args.includes('resume')); assert(rows[5].args.includes('resume'));
-    // Простой короткий вопрос без выбора модели и уровня получает gpt-6.2-sol low.
-    assert.equal(rows[3].args[rows[3].args.indexOf('-m') + 1], 'gpt-6.2-sol'); assert(rows[3].args.includes('model_reasoning_effort="low"'));
-    assert.equal(readJob(d.id).model, 'gpt-6.2-sol'); assert.equal(readJob(d.id).effort, 'low');
+    assert(rows[1].args.includes('resume'));
+    // Простой короткий вопрос без выбора модели и уровня получает gpt-6.3-astra low.
+    assert.equal(rows[3].args[rows[3].args.indexOf('-m') + 1], 'gpt-6.3-astra'); assert(rows[3].args.includes('model_reasoning_effort="low"'));
+    assert.equal(readJob(d.id).model, 'gpt-6.3-astra'); assert.equal(readJob(d.id).effort, 'low');
     assert.equal(readJob(a.id).provenance.provider_reported_text_model, 'unknown');
+    json(path.join(jobs, quotaCard.id + '.json'), { ...quotaCard, lastQuotaAt: new Date(0).toISOString() });
+    const explicit = await send({ model: 'gpt-6.2-sol', effort: 'low', level: 'strong' });
+    await wait(explicit.id, 'done');
+    assert.equal(readJob(explicit.id).model, 'gpt-6.2-sol');
+    const explicitArgs = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).at(-1).args;
+    assert.equal(explicitArgs[explicitArgs.indexOf('-m') + 1], 'gpt-6.2-sol');
     const changeReview = { name: 'review-model', base: 'a'.repeat(40), candidate: 'b'.repeat(40) };
     const changeFile = path.join(state, 'changes', changeReview.name + '.json');
     json(changeFile, { ...changeReview, status: 'кандидат' });
     const reviewArgs = { change: changeReview.name, role: 'проверка', task: 'Дай оценку этому изменению' };
     const review = await send(reviewArgs);
-    assert.match(review.text, /gpt-6\.2-astra high.*review_high/);
+    assert.match(review.text, /gpt-6\.3-astra high.*review_high/);
     await wait(review.id, 'done');
     assert.deepEqual(readJob(review.id).changeReview, changeReview);
     const reviewArgsLog = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).at(-1).args;
-    assert.equal(reviewArgsLog[reviewArgsLog.indexOf('-m') + 1], 'gpt-6.2-astra');
+    assert.equal(reviewArgsLog[reviewArgsLog.indexOf('-m') + 1], 'gpt-6.3-astra');
     assert(reviewArgsLog.includes('model_reasoning_effort="high"'));
     assert((await call({ ...reviewArgs, change: 'missing' })).isError);
     assert((await call({ ...reviewArgs, role: 'совет' })).isError);
@@ -333,7 +349,7 @@ test('О11: model/effort в новом запуске, продолжении, �
 });
 test('О14: рецепт, сохранение NODE_PATH, модели и самонапоминание', () => {
   const rule = fs.readFileSync(path.join(__dirname, '../rules/claude.md'), 'utf8');
-  for (const part of ['git clone --no-hardlinks', 'git checkout --detach', 'junction', 'node tools/fingerprint.js', 'MOST_CLIENT=claude', 'MOST_JOB_ID', 'MOST_REPO_ROOT', 'send_later', '20–30', 'gemini-4-argon-high']) assert(rule.includes(part), part);
+  for (const part of ['git clone --no-hardlinks', 'git checkout --detach', 'junction', 'node tools/fingerprint.js', 'MOST_CLIENT=claude', 'MOST_JOB_ID', 'MOST_REPO_ROOT', 'send_later', '20–30', 'gemini-4-neon-high']) assert(rule.includes(part), part);
   assert(fs.readFileSync(path.join(__dirname, 'team-v22-full-access.js'), 'utf8').includes("[process.env.NODE_PATH, path.join(ROOT, 'node_modules')]"));
 });
 run(tests);

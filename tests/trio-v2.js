@@ -238,7 +238,7 @@ test('E1: гостевые списки инструментов, очередь
       assert.equal(read(path.join(state,'ready',who+'.json')).release,path.resolve(__dirname,'..'));
       const result=await guest.callTool({name:who+'_result',arguments:{id}});assert.match(result.content[0].text,/Принято 100 %/);
       // team-v58: чат участника получает полный набор дирижёра на team (все девять инструментов); диагностика открыта.
-      const team=await connect('team','codex');const teamTools=(await team.listTools()).tools;assert.deepEqual(teamTools.map(t=>t.name).sort(),['team_ask','team_ask_result','team_change','team_inbox','team_members','team_rules','team_scenario','team_status','team_work','team_word'].sort());
+      const team=await connect('team','codex');const teamTools=(await team.listTools()).tools;assert.deepEqual(teamTools.map(t=>t.name).sort(),['team_ask','team_ask_result','team_change','team_inbox','team_members','team_cancel', 'team_result', 'team_rules','team_scenario', 'team_send','team_status','team_work','team_word'].sort());
       assert(teamTools.find(t=>t.name==='team_work').inputSchema.properties.stages.items.properties.closes);
       assert(!(await team.callTool({name:'team_status',arguments:{notify_test:true}})).isError,'диагностика открыта чату участника');
       assert((await team.callTool({name:'team_work',arguments:{owner: 'test-owner', action: 'create',name:'no'}})).isError); // дисциплина содержания — отказ (не по праву)

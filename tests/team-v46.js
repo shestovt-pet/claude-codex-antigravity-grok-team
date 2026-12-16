@@ -45,7 +45,7 @@ test('Матрица 12 направлений: canSend и регистраци�
   assert.deepEqual(access.guestTools('claude', 'claude-print'), ['claude_status', 'claude_send', 'claude_result']);
   assert(!access.guestTools('claude', 'claude-print').includes('claude_cancel'), 'claude-print не получает claude_cancel на своём сервере');
   assert.deepEqual(access.guestTools('team', 'claude-print').sort(),
-    ['team_status', 'team_rules', 'team_work', 'team_ask', 'team_ask_result'].sort());
+    ['team_status', 'team_rules', 'team_work', 'team_ask', 'team_ask_result', 'team_send', 'team_result', 'team_cancel'].sort());
 });
 
 test('claude-print — всегда гость; роли дирижёра не наследуются, запись — по реестру', () => {
@@ -372,7 +372,7 @@ test('claude_send: роль «проверка» допускается (без 
 
 test('team-v48e Г4c: claude fullAccessAllowed и бан записи гостю сняты безусловно (тумблер MOST_GUEST_STRICT удалён)', async () => {
   const Module = require('module'), file = path.join(ROOT, 'servers/claude/index.js');
-  const src = fs.readFileSync(file, 'utf8'), end = src.indexOf('\n(async () => {');
+  const src = fs.readFileSync(file, 'utf8'), end = src.indexOf('\nasync function start() {');
   assert(end > 0);
   const m = new Module(file, module); m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
   m._compile(src.slice(0, end) + '\nmodule.exports = { fullAccessAllowed };', file);

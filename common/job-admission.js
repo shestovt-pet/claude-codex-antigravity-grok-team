@@ -18,6 +18,8 @@ const fileOf = (state, key) => path.join(dir(state), key + '.json');
 // Принципал отправителя выводится из access/job-chain: поручение — по его собственному поручению, чат — по каналу.
 // Произвольный owner из текста принципалом не становится.
 function principal(access = require('./access')) {
+  const scenario = access.routeSender?.getStore()?.scenarioPrincipal;
+  if (scenario) return scenario;
   let job = null;
   try { job = require('./job-identity').currentJob(); } catch {}
   if (job && job.id) return 'job:' + job.id;
@@ -100,7 +102,7 @@ function releaseUnpublished(state, admissionId, { instance, lock, published } = 
   // Узкое снятие точного замка постановки по его instance (без обхода чужих хранилищ).
   if (lock && lock.instance) {
     let r;
-    try { r = require('./write-lock').releaseOrphan({ instance: lock.instance, folder: lock.folder, jobId: lock.jobId }, state); }
+    try { r = require('./write-lock').releaseOrphan({ instance: lock.instance, folder: lock.folder, jobId: lock.jobId }, state, { restoreHandoff: true }); }
     catch (e) { const recoveryId = markRecovery(state, admissionId, 'откат замка: ' + e.message); return { released: false, recovery: true, recoveryId, error: e.message }; }
     if (!r.released && !r.absent) { const recoveryId = markRecovery(state, admissionId, 'замок постановки не снят'); return { released: false, recovery: true, recoveryId }; }
   }

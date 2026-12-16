@@ -6,6 +6,7 @@ const { name, inside, git, repository, hash, clean, atomic } = require('./team-g
 const stores = require('./team-store'),
   deployer = require('./deploy');
 const { format, duration } = require('./format');
+const VERSION = require('../package.json').version;
 const participants = require('./members').ids;
 const sha = value => require('crypto').createHash('sha256').update(value).digest('hex');
 const requestText = c => c.request ? 'Запрос пользователя ' + c.requestMark + ':\n' + c.request + (c.fast ? '\nМалая правка, карточка sha256 ' + c.cardHash + ':\n' + c.note + '\nМалая ли правка — обязательный вопрос ревью.\n' : '\nЗамысел: ' + c.designFile + ', sha256 ' + c.designHash + '\n') : 'запрос не сохранён (изменение начато до ворот запроса)\n';
@@ -702,6 +703,9 @@ class Team {
       }
       if (a.action === 'verdict') {
         this.checkPair(a, p);
+        const actual = a.who === 'user' ? null : require('./reroute').resolvedReview(a.job_id);
+        if (actual) a = { ...a, who: actual.who, job_id: actual.id };
+        let reviewer;
         if (!clean(folder)) throw Error('Рабочая копия грязная; сначала зафиксируйте изменения.');
         if (!['ПРИНЯТО', 'НЕ ПРИНЯТО', 'РЕШЕНИЕ ПОЛЬЗОВАТЕЛЯ'].includes(a.decision))
           throw Error('Неизвестный вердикт.');
@@ -724,6 +728,7 @@ class Team {
           if (a.who !== 'claude') {
             if (!require('./members').seatIds.includes(a.who)) throw Error('Участник не голосует в кандидате А.');
             const j = stores.review(a.who, a.job_id, a.base, a.candidate, a.decision, c.requestMark);
+            if (actual) reviewer = { family: require('./stage-gate').reviewerFamily({ ...j, who: actual.who }), model: j.reportedModel || j.model };
             if (c.fast && !(j.task || j.poruchenie || '').includes(c.cardHash)) throw Error('В поручении ревью нужен sha256 карточки малой правки.');
             systemic(c, a.who, a.job_id, j.reviewText);
           }
@@ -736,6 +741,7 @@ class Team {
           candidate: a.candidate,
           decision: a.decision,
           job_id: a.job_id,
+          ...reviewer,
           replaces: a.replaces,
           quote: a.quote,
           note: a.note,
@@ -1155,6 +1161,14 @@ class Team {
     await section('Расхождение версий', () => rows.push(...require('./release-drift').lines(this.root, stateDir, { full: true })));
     if (warning) rows.unshift(warning);
     await section('Нагрузка', () => rows.push(require('./summary').loadLine(this.state, Object.fromEntries(require('./members').helpers.map(who => [who, stores.list(who, true, snapshot).jobs])))));
+    await section('Рутина', () => {
+      const jobs = {};
+      for (const who of require('./members').scanIds) {
+        try { jobs[who] = stores.list(who, true, snapshot).jobs; }
+        catch (e) { rows.push('Ошибка чтения ' + who + ': ' + require('./errors').errorText(e)); }
+      }
+      rows.push(...require('./summary').routineLines(jobs));
+    });
     for (const who of require('./members').scanIds) {
       await section('Поручения ' + who, async () => {
         const { jobs, errors } = stores.list(who, true, snapshot),
@@ -1172,6 +1186,7 @@ class Team {
                 .sort()
                 .at(-1) || 'не зафиксировано'),
           );
+        rows.push(...require('./summary').modelDifferences(who, jobs));
         rows.push(who + ': карточек ' + jobs.length + ', архивных ' + jobs.filter((j) => j.archived).length + '.');
         for (const j of jobs) {
           const locks = require('./locks');
@@ -1295,7 +1310,7 @@ class Team {
     });
     await section('Версия team', async () => {
       rows.push(
-        'team: версия процесса 0.5.8; версия на диске ' +
+        'team: версия процесса ' + VERSION + '; версия на диске ' +
           read(path.join(__dirname, '../package.json')).version +
           '; файл процесса: ' +
           path.join(__dirname, '../servers/team/index.js'),

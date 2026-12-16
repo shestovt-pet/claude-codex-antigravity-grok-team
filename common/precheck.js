@@ -133,7 +133,7 @@ function designVoteWarnings(c) {
   const seats = require('./team-seats'), current = { ...c, designHash: hash };
   // Места — ровно обязательные голосующие: удалённое место не исчезает из проверки.
   let required;
-  try { required = require('./members').requiredVoters().map(m => m.id); }
+  try { required = require('./members').requiredVoters({ quotaPause: true }).map(m => m.id); }
   catch (e) { out.push(e.message); return out; }
   for (const who of required) {
     const st = seats.seat(current, who, 'design');

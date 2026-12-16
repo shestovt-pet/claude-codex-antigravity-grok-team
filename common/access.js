@@ -4,8 +4,10 @@
 // Preserves ready() + queued + Russian guest errors so Claude Desktop path stays intact when MOST_CLIENT=claude and no fallback session.
 const fs = require('fs');
 const path = require('path');
+const routeSender = new (require('node:async_hooks').AsyncLocalStorage)();
 
 function client() {
+  if (routeSender.getStore()) return routeSender.getStore().client;
   const c0 = process.env.MOST_CLIENT;
   let c;
   if (!c0 || !String(c0).trim()) {
@@ -83,6 +85,7 @@ function assertPeerNotJudge(opts = {}) {
 
 // Сеанс-поручение: в нём человека нет (пишет помощник), поэтому к воротам установки он не допускается.
 function jobSession() {
+  if (routeSender.getStore()) return !!routeSender.getStore().chain;
   const c = client();
   return !!process.env.MOST_JOB_ID || c === 'job' || c === 'claude-print';
 }
@@ -93,10 +96,14 @@ function jobSession() {
 // (jobSession): из поручения права не расширяются. Имя клиента (MOST_CLIENT) задаётся окружением и само прав чата не даёт —
 // нужна доказанная цепочка предков. Исторический Grok и неизвестный клиент чатом не считаются.
 function chatSession() {
+  if (routeSender.getStore()) return routeSender.getStore().chat;
   return !jobSession() && registeredMember(client()) && require('./chat-origin').ok();
 }
 
 function allowed(server, tool, opts = {}) {
+  if (routeSender.getStore() && (server === 'team' || !new RegExp('^' + server + '_(send|result|status|cancel)$').test(tool)))
+    return false;
+  if (server !== 'team' && ['team_send', 'team_result', 'team_cancel'].includes(tool)) return false;
   assertPeerNotJudge(opts);
   const changeTool = tool === 'team_change' || /deploy/i.test(tool);
   // Установщик прежнего релиза проверяет список прежним набором (legacyTools); установщик team-v19+ просит полный (MOST_PROBE_GUEST=full).
@@ -152,7 +159,7 @@ function registeredMember(c) {
 // Claude регистрируются целиком. Чат любого зарегистрированного участника получает этот набор; действия внутри
 // team_change/team_word разграничивает guard, цикл «сам себе» на *_send ловит lineage при вызове (не на регистрации).
 function fullChatTools(server) {
-  if (server === 'team') return ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario'];
+  if (server === 'team') return ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario', 'team_send', 'team_result', 'team_cancel'];
   if (server === 'antigravity') return ['antigravity_status', 'antigravity_send', 'antigravity_result', 'antigravity_apply', 'antigravity_cancel'];
   return [server + '_status', server + '_send', server + '_result', server + '_cancel'];
 }
@@ -175,7 +182,8 @@ function jobTools(server, c) {
   // при вызове, §D); прежнее исключение снято (тумблер MOST_GUEST_STRICT удалён).
   if (member && !member.roles.sends) return server === 'team' ? ['team_status', 'team_rules', 'team_work'] : [server + '_status', server + '_result'];
   const seat = !!member?.roles.fallback_conductor;
-  if (server === 'team') return ['team_status', 'team_rules', 'team_work', 'team_ask', 'team_ask_result', ...(seat ? ['team_word'] : [])];
+  if (server === 'team') return ['team_status', 'team_rules', 'team_work', 'team_ask', 'team_ask_result',
+    ...(member ? ['team_send', 'team_result', 'team_cancel'] : []), ...(seat ? ['team_word'] : [])];
   const base = [server + '_status', server + '_send', server + '_result'];
   if (seat && c === server) return [...base, ...(server === 'antigravity' ? ['antigravity_apply', 'antigravity_cancel'] : ['codex_cancel'])];
   const peer = c === 'claude' ? 'codex' : c;
@@ -242,6 +250,8 @@ function guard(server, tool, a = {}, opts = {}) {
   ))) {
     throw Error('Гостю это действие запрещено; изменения не выполнены.');
   }
+  // team_send выбирает получателя позже. Его собственные guard и job-chain проверят каждую попытку.
+  if (tool === 'team_send') return;
   if (/_send$/.test(tool) && server !== 'grok') {
     const members = require('./members'), recipient = members.receiver(server);
     // team-v48e Г4e: получатель должен существовать — всегда (подлинность реестра); ролевой фильтр (sends/receives/writer)
@@ -306,5 +316,6 @@ function chatOriginOk() { try { return require('./chat-origin').ok(); } catch { 
 module.exports = {
   client, guest, authority, isGateJudge, peerIsAuthority, assertPeerNotJudge,
   allowed, guestTools, offered, guard, ready, queued, describe, readSessionAuthority, jobSession, chatSession,
+  routeSender,
   registeredMember, chatOriginReason, chatOriginOk,
 };

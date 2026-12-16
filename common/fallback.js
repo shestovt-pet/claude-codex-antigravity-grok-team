@@ -145,6 +145,14 @@ function refusalText(m) {
 // Права при вызове (К2, Р-д). Регистрация — access.allowed, здесь — условие «режим активен и ты дирижёр».
 function guard(server, tool, a = {}) {
   const acc = access(), client = acc.client(), send = /_send$/.test(tool);
+  const resumed = acc.routeSender.getStore();
+  if (resumed && resumed.chain) {
+    if (send) require('./job-chain').admit(server, tool, a);
+    if (/_cancel$/.test(tool) && require('./reroute').routeFor(a.id)?.id !== resumed.id)
+      throw Error('Номер отмены не принадлежит возобновляемому маршруту.');
+    return;
+  }
+  if (resumed?.chat) return;
   if (!acc.guest()) {
     const m = words().mode();
     if (!m.active) return;

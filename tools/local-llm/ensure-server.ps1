@@ -35,6 +35,8 @@ $StartPs1  = Join-Path $PSScriptRoot 'start-server.ps1'
 $HealthUrl = 'http://127.0.0.1:{0}/health' -f $Port
 $MutexName = 'Local\ThinkingCapEnsureServer' + $Port
 $LastUsed  = Join-Path $Root 'last-used.txt'
+$ServerInfoFile = Join-Path $Root 'server-info.json'
+$UpgradeFile = Join-Path $Root ('upgrade-gpu-{0}.txt' -f $Port)
 $StartArg  = '(?:^|\s)-File\s+"?' + [regex]::Escape($StartPs1) + '"?(?=\s|$)'
 $PortArg   = '(?:^|\s)-Port\s+' + $Port + '(?=\s|$)'
 $Launch = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Root "{1}" -Port {2} -LlamaServer "{3}" -ModelPath "{4}"' -f $StartPs1, (Join-Path $Root '.'), $Port, $LlamaServer, $ModelPath
@@ -68,6 +70,33 @@ function Get-ServerMode {
     return 'unknown'
 }
 
+function Read-ServerInfo {
+    try { return (Get-Content -LiteralPath $ServerInfoFile -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Wait-GpuUpgrade {
+    if ($CpuOnly) { return $true }
+    $info = Read-ServerInfo
+    if (-not $info -or $info.mode -ne 'CPU' -or -not $info.can_upgrade -or -not (Find-Wrapper)) { return $true }
+    try {
+        $free = @(& nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>$null)
+        $mib = 0
+        if (-not $free.Count -or -not [int]::TryParse(([string]$free[0]).Trim(), [ref]$mib) -or $mib -lt $info.min_offload_mib) {
+            return $true
+        }
+    } catch { return $true }
+
+    Set-Content -LiteralPath $UpgradeFile -Value $info.pid -Encoding ASCII
+    while ((Get-Date) -lt $deadline) {
+        $current = Read-ServerInfo
+        if (($current -and $current.pid -ne $info.pid -or -not (Test-Path -LiteralPath $UpgradeFile)) -and (Test-Health)) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
 function Find-Wrapper {
     param([switch]$IncludeWatchOnly)
     return (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
@@ -97,7 +126,8 @@ try {
     if (Test-Health) {
         $wrapper = Find-Wrapper -IncludeWatchOnly
         if ($wrapper) {
-            $status = 'ready'
+            if (Wait-GpuUpgrade) { $status = 'ready' }
+            else { $failureReason = 'server did not become ready after GPU upgrade' }
         } else {
             # Healthy server but no watchdog: start a watch-only wrapper.
             $mutex = New-Object -TypeName System.Threading.Mutex -ArgumentList @($false, $MutexName)

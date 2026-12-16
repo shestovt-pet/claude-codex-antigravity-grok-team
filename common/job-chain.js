@@ -12,12 +12,27 @@ const SAFE = /^[A-Za-z0-9_-]{1,80}$/;
 const granted = new WeakMap();
 const dir = () => path.join(require('./paths').stateDir, 'job-chain');
 
-function cards() {
+function cards(forSend = false) {
+  let unreadable;
   const members = require('./members'), store = require('./team-store'), out = [];
   for (const who of members.scanIds) {
     const listed = store.list(who, false);
-    if (listed.errors.length) throw Error('карточки ' + who + ' не читаются');
+    if (listed.errors.length) unreadable = 'карточки ' + who + ' не читаются';
     for (const j of listed.jobs) out.push({ ...j, member: who });
+  }
+  if (unreadable) {
+    // Только отправитель с доказанным процессом может пропустить постороннюю
+    // ошибку. Все номера его цепочки должны читаться однозначно и без индекса.
+    if (!forSend || !require('./access').jobSession()) throw Error(unreadable);
+    const p = parent(out);
+    if (!p.byAncestors) throw Error(unreadable);
+    const seen = new Set();
+    for (let id = p.job.id; id;) {
+      const job = require('./job-identity').byId(id);
+      if (!job || seen.has(id) || job.archived) throw Error(unreadable);
+      seen.add(id);
+      id = job.parentJob;
+    }
   }
   return out;
 }
@@ -27,12 +42,18 @@ function refuse(reason) {
 // Родитель: MOST_JOB_ID обязателен (ставит только fallback.jobEnv при запуске поручения); ровно одна карточка с этим номером,
 // в статусе running. Если среди предков процесса есть идущее поручение (childPid/agyPid), это должно быть оно же.
 function parent(all, chain) {
+  const resumed = require('./access').routeSender.getStore()?.chain;
+  if (resumed) {
+    const job = all.find(j => j.id === resumed.parentJob && !j.archived && j.status === 'running');
+    return job ? { job } : { error: 'родитель поручения завершился' };
+  }
   const id = process.env.MOST_JOB_ID;
   if (!id || !SAFE.test(id)) return { error: 'нет номера поручения-родителя (MOST_JOB_ID)' };
   const hit = all.filter(j => j.id === id);
   if (hit.length !== 1) return { error: 'поручение ' + id + ' не найдено среди карточек' };
   const job = hit[0];
-  if (job.archived || job.status !== 'running') return { error: 'поручение-родитель ' + id + ' не идёт (' + job.status + ')' };
+  if (job.archived) return { error: 'поручение-родитель ' + id + ' в архиве' };
+  if (job.status !== 'running') return { error: 'поручение-родитель ' + id + ' не идёт (' + job.status + ')' };
   if (!SAFE.test(job.rootJob || job.id)) return { error: 'у родителя повреждён корень цепочки' };
   if (chain === undefined) { try { chain = require('./fallback').ancestors(); } catch { return { error: 'не удалось снять отпечаток процесса' }; } }
   if (!Array.isArray(chain) || !chain.length) return { error: 'не удалось снять отпечаток процесса' };
@@ -48,6 +69,16 @@ function parent(all, chain) {
   if (other) return { error: 'MOST_JOB_ID и предки процесса указывают на разные поручения' };
   return { job, byAncestors: own };
 }
+// parent сообщает факт происхождения и для других инструментов. При отправке
+// сверяем записанный PID и окно старта. Возобновление маршрута проверено по подписи.
+function senderParent(all, ancestors) {
+  const p = parent(all, ancestors);
+  if (p.error) refuse(p.error);
+  if (!require('./access').routeSender.getStore()?.chain && !p.byAncestors &&
+      PID_FIELDS.some(f => Number.isInteger(p.job[f])))
+    refuse('номер поручения верный, процесса среди предков нет');
+  return p.job;
+}
 function startedAfter(proc, card) {
   const a = Date.parse(proc), b = Date.parse(card);
   return Number.isFinite(a) && Number.isFinite(b) && a >= b - 5000 && a <= b + 600000;
@@ -59,7 +90,9 @@ function lineageRefusal(server, job, all, allowMissing = false) {
     if (seen.has(job.id)) return 'цикл в цепочке поручений';
     seen.add(job.id);
     if (!job.member) return 'неизвестен исполнитель в цепочке';
-    if (job.member === server) return 'получатель уже есть в цепочке поручений';
+    const members = require('./members');
+    if (job.member === server || members.receiver(server)?.id === job.member)
+      return 'получатель уже есть в цепочке поручений';
     if (!job.parentJob) return null;
     const hits = all.filter(j => j.id === job.parentJob);
     if (hits.length !== 1) return allowMissing && !hits.length ? null : 'предок цепочки не найден однозначно';
@@ -83,23 +116,43 @@ function admit(server, tool, a = {}, opts = {}) {
   if (server === 'team') refuse('сервер team поручений не принимает');
   // team-v48e Г3: запреты вида подпоручения и числовые кепки сняты безусловно; остаётся подлинность/подпись/живой родитель/lineage.
   let all;
-  try { all = opts.cards || cards(); } catch (e) { refuse(e.message); }
-  const p = parent(all, opts.ancestors);
-  if (p.error) refuse(p.error);
+  try { all = opts.cards || cards(true); } catch (e) { refuse(e.message); }
+  const job = senderParent(all, opts.ancestors);
   // Возврат к предку/повтор участника запрещён всегда (защита от рекурсивной лавины).
-  const cycle = lineageRefusal(server, p.job, all);
+  const cycle = lineageRefusal(server, job, all);
   if (cycle) refuse(cycle);
-  const depth = (Number.isInteger(p.job.depth) ? p.job.depth : 0) + 1;
-  const root = p.job.rootJob || p.job.id, nonce = crypto.randomUUID();
-  const rootSlot = reserve('root', root, nonce);
-  const parentSlot = reserve('parent', p.job.id, nonce);
-  const c = { parentJob: p.job.id, rootJob: root, depth, parentSlot, rootSlot, chainNonce: nonce };
+  const c = require('./reroute').dispatch()?.chain || reserveChain(job);
+  if (c.parentJob !== job.id) refuse('не совпадает родитель маршрута');
   granted.set(a, c);
   return c;
+}
+function reserveChain(job) {
+  const depth = (Number.isInteger(job.depth) ? job.depth : 0) + 1;
+  const root = job.rootJob || job.id, nonce = crypto.randomUUID();
+  const rootSlot = reserve('root', root, nonce);
+  const parentSlot = reserve('parent', job.id, nonce);
+  return { parentJob: job.id, rootJob: root, depth, parentSlot, rootSlot, chainNonce: nonce };
+}
+function senderJob() {
+  return senderParent(cards(true));
+}
+function captureRoute() {
+  if (!require('./access').jobSession()) return null;
+  return reserveChain(senderJob());
 }
 // Поля цепочки в карточку — только выданные admit этому же объекту аргументов.
 function fields(a) {
   return a && typeof a === 'object' && granted.has(a) ? { ...granted.get(a) } : {};
+}
+function routeRefusal(server, chain) {
+  if (!chain && !require('./access').jobSession()) return null;
+  const all = cards(true);
+  if (chain) {
+    const job = all.find(j => j.id === chain.parentJob && !j.archived && j.status === 'running');
+    return job ? lineageRefusal(server, job, all) : 'родитель поручения завершился';
+  }
+  const p = parent(all);
+  return p.error || lineageRefusal(server, p.job, all);
 }
 // team-v48 Г4d (§D.3): вызов из поручения-сеанса (MOST_CLIENT=job, MOST_JOB_ID задан).
 function fromJob() {
@@ -177,4 +230,4 @@ function queuedRefusal(card, all, server) {
   return null;
 }
 
-module.exports = { admit, parent, fields, queuedRefusal, cards, reserve, fromJob, isDescendant, assertDescendant };
+module.exports = { admit, parent, fields, routeRefusal, senderJob, captureRoute, queuedRefusal, cards, reserve, fromJob, isDescendant, assertDescendant };

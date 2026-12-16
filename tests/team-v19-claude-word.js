@@ -372,7 +372,7 @@ test('11, К2: сервер своей семьи — инструменты у 
   } finally { await s.close(); }
   const team = await mcp('team', 'codex', guestEnv());
   // team-v58: чат участника получает полный набор дирижёра на team — все девять инструментов.
-  try { assert.deepEqual(await team.tools(), ['team_ask', 'team_ask_result', 'team_change', 'team_inbox', 'team_members', 'team_rules', 'team_scenario', 'team_status', 'team_word', 'team_work']); } finally { await team.close(); }
+  try { assert.deepEqual(await team.tools(), ['team_ask', 'team_ask_result', 'team_cancel', 'team_change', 'team_inbox', 'team_members', 'team_result', 'team_rules', 'team_scenario', 'team_send', 'team_status', 'team_word', 'team_work']); } finally { await team.close(); }
   const agy = await mcp('antigravity', 'antigravity', guestEnv());
   // team-v48e Г4b-2b: свой сервер Antigravity открыт гостю безусловно (как Codex) — antigravity_send проходит guard
   // (упирается в проверку режима review, а не в «только дирижёр»); тумблер MOST_GUEST_STRICT удалён.
@@ -777,7 +777,7 @@ test('25, К2: разрешения Antigravity и config.toml — team_word и 
   assert.deepEqual(Object.keys(agy.mcpServers).sort(), [...lib('members').installedServers].sort());
   const acc = lib('access');
   // team-v58: чат участника получает полный набор дирижёра; Grok (не член связки) — прежний набор только для чтения/вопросов.
-  assert.deepEqual(acc.guestTools('team', 'codex'), ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario']);
+  assert.deepEqual(acc.guestTools('team', 'codex'), ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario', 'team_send', 'team_result', 'team_cancel']);
   assert.deepEqual(acc.guestTools('team', 'grok'), ['team_status', 'team_rules', 'team_work', 'team_ask', 'team_ask_result']);
   assert.deepEqual(acc.guestTools('codex', 'codex'), ['codex_status', 'codex_send', 'codex_result', 'codex_cancel']);
   assert.deepEqual(acc.guestTools('antigravity', 'codex'), ['antigravity_status', 'antigravity_send', 'antigravity_result', 'antigravity_apply', 'antigravity_cancel']);
@@ -787,7 +787,7 @@ test('25, К2: разрешения Antigravity и config.toml — team_word и 
   const base = { ...process.env, MOST_CLIENT: 'codex', MOST_PROBE_ONLY: '1' };
   const full = (await probe(file, { ...base, MOST_PROBE_GUEST: 'full' })).tools.map(t => t.name).sort();
   // team-v58: полная проба чата участника включает весь набор дирижёра team.
-  assert.deepEqual(full, ['team_ask', 'team_ask_result', 'team_change', 'team_inbox', 'team_members', 'team_rules', 'team_scenario', 'team_status', 'team_word', 'team_work']);
+  assert.deepEqual(full, ['team_ask', 'team_ask_result', 'team_cancel', 'team_change', 'team_inbox', 'team_members', 'team_result', 'team_rules', 'team_scenario', 'team_send', 'team_status', 'team_word', 'team_work']);
   const legacy = (await probe(file, base)).tools.map(t => t.name).sort();
   assert.deepEqual(legacy, ['team_rules', 'team_status', 'team_work'], 'установщик прежнего релиза проверяет прежним списком (без team_change)');
   const own = (await probe(path.join(ROOT, 'servers', 'codex', 'index.js'), { ...base, MOST_PROBE_GUEST: 'full' })).tools.map(t => t.name).sort();

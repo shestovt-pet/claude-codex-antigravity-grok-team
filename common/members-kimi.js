@@ -1,169 +1,23 @@
 'use strict';
 const fs = require('fs'), path = require('path');
+const RIGHTS_MIGRATION = 'kimi-rights-628';
+const MASKS = ['kimi/kimi_send', 'kimi/kimi_result', 'kimi/kimi_status'];
+const kimiMember = roster => roster?.members.find(m => m.adapter === 'kimi-cli');
 function member() {
   return { id: 'kimi', family: 'moonshot', title: 'Kimi', specialization: 'чтение входящих материалов и независимая проверка', external: true, adapter: 'kimi-cli', adapter_params: {},
-    roles: { receives: true, sends: false, voter: true, writer: false, conductor: false, fallback_conductor: false, literary: false },
-    state: 'paused', pause: { kind: 'manual', scope: 'participant', since: new Date().toISOString(), until: null, next_probe: null } };
+    roles: { receives: true, sends: true, voter: true, writer: true, conductor: false, fallback_conductor: false, literary: false },
+    state: 'active', pause: null };
 }
-const MASKS = ['kimi/kimi_send', 'kimi/kimi_result', 'kimi/kimi_status'];
-// team-v56 А5 (ревью Kimi №3): «живая приёмка А3» — ОТДЕЛЬНЫЙ от технической пробы совместимости артефакт
-// kimi-acceptance.json. Он подтверждает сквозную работу send→result, team_ask и отмены собственного тестового потомка и
-// привязан к хешам кандидата: версия политики доказательства, CLI (sha256), профили всех запусков и целевой набор ролей.
-// Технический probe-ok его не подменяет (probe:true отвергается). Без действительного артефакта sends не публикуется и
-// исходная пауза не снимается (замысел А5: «ручная пауза до живой приёмки А3»).
-function acceptanceFile(state) { return path.join(state, 'kimi-acceptance.json'); }
-// team-v56 И1б (ревью Codex 4/Gemini-А): хеш реализации исходящих Kimi. Любая правка кода запуска/материала/ревью/MCP/
-// миграции инвалидирует старый артефакт приёмки. Вынесен в kimi-launch.js (общий для привязки приёмки и для записи
-// implHash в карточку поручения самим сервером при запуске — team-v56 Л1).
-function acceptanceBinding() {
-  const launch = require('./kimi-launch'), kimiMcp = require('./kimi-mcp');
-  // team-v56 И1б: профили совет/текст привязываются с ТОЧНЫМ перечнем инструментов MCP (RECIPIENTS): смена получателей
-  // или их инструментов меняет profileShas и инвалидирует старую приёмку А3. Профиль «проверка» — без MCP (независимость).
-  const tools = kimiMcp.profileTools();
-  const profileShas = {
-    review: launch.profile({ role: 'проверка', write: false, fullAccess: false }).sha256,
-    reader: launch.profile({ role: 'совет', write: false, fullAccess: false }, tools).sha256,
-    writer: launch.profile({ role: 'совет', write: true, fullAccess: false }, tools).sha256,
-    writerFull: launch.profile({ role: 'совет', write: true, fullAccess: true }, tools).sha256 };
-  let cliSha256 = null; try { cliSha256 = launch.identity().sha256; } catch {}
-  return { policy: launch.POLICY, roles: { writer: true, sends: true }, profileShas, mcpTools: tools, implHash: launch.implementationHash(), cliSha256 };
+function manualPause() {
+  return { kind: 'manual', scope: 'participant', since: new Date().toISOString(), until: null, next_probe: null };
 }
-// team-v56 К3 (ревью Kimi 1 круг 3): каждая ссылка приёмки привязана к ФАКТИЧЕСКОЙ операции по следам, которые мост реально
-// пишет на диск, а не к «любой завершённой карточке». Прежняя проверка (существование card.json + статус done/applied)
-// позволяла подставить одну постороннюю завершённую карточку во все четыре поля. Теперь:
-//  send/result/cancel_child — дочерняя карточка исходящего поручения Kimi в хранилище получателя: from='kimi'
-//    (servers/*/index.js: from = memberId(access.client()) = исполнитель-родитель) и parentJob = поручение Kimi, которое
-//    мост перечислил в своих delegations/outgoingCount (common() в servers/kimi/index.js). Это доказывает, что исходящее
-//    отправил именно Kimi, а не просто чья-то карточка с from.
-//  result — та же дочерняя карточка, завершённая успехом с читаемым результатом, И след получения результата родителем (Л2).
-//  cancel_child — дочерняя карточка-потомок Kimi, отменённая с подтверждением остановки (cancelled/stop_confirmed + stopConfirmed).
-//  team_ask — запись входящих дирижёру state/inbox/<id>.json (common/inbox.js): автор-поручение Kimi, status='answered' с ответом.
-// Различимость: team_ask — не карточка (иной namespace); result (done) и cancel_child (cancelled) взаимно исключают статусы,
-// поэтому одну карточку нельзя подставить во все поля.
-// team-v56 Л1 (ревью Kimi круг 4): каждое родительское поручение Kimi доказуемо относится к ТЕКУЩЕЙ привязке приёмки —
-// запущено тем же CLI (cli.sha256) и той же реализацией (implHash пишет сервер при запуске) и начато не раньше момента
-// начала приёмки (rec.startedAt). Старые операции (например, при другой версии CLI или до начала приёмки) приёмку не дают.
-// team-v56 Л2 (ревью Kimi круг 4 → круг 5, М1): result действителен ТОЛЬКО при доказуемом следе ВЫДАЧИ готового результата
-// этому родителю. Прежний след (resultsReceived из stream.ndjson родителя) засчитывал любой ответ на вызов *_result, в том
-// числе «ещё работает»/ошибку: родитель мог получить «ещё идёт», потомок завершался позже, и приёмка проходила без
-// фактического получения готового результата. Теперь факт выдачи пишет сам сервер-получатель (codex/deepseek/kimi_result,
-// common/result-receipt) в карточку ПОТОМКА: отметка resultDeliveries { to: номер родителя, at, sha256 }. Приёмка проверяет,
-// что выдано именно этому родителю (to), после finishedAt потомка (at) и с sha256 ТЕКУЩЕГО результата карточки (не замена).
-function kimiJobCard(state, id) {
-  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return null;
-  try { const c = JSON.parse(fs.readFileSync(path.join(state, 'kimi-jobs', id, 'card.json'), 'utf8').replace(/^﻿/, '')); return c && c.id === id ? c : null; }
-  catch { return null; }
-}
-function acceptanceJobs(state, rec, want) {
-  if (!rec.jobs || typeof rec.jobs !== 'object') return false;
-  // Л1: артефакт обязан нести момент начала приёмки; все операции — не раньше него.
-  const start = Date.parse(rec.startedAt);
-  if (!Number.isFinite(start)) return false;
-  const live = require('./live-jobs');
-  let all; try { all = live.cards({ stateDir: state, strictStores: true }); } catch { return false; }
-  // Л1: родительское поручение Kimi, привязанное к текущей приёмке — тот же CLI и реализация, начато не раньше начала приёмки.
-  const boundParent = id => {
-    const parent = kimiJobCard(state, id);
-    if (!parent || !parent.cli || parent.cli.sha256 !== want.cliSha256 || parent.implHash !== want.implHash) return null;
-    const t = Date.parse(parent.startedAt);
-    if (!Number.isFinite(t) || t < start) return null;
-    return parent;
-  };
-  // Дочерняя карточка исходящего Kimi: ровно одна карточка с этим id, from='kimi', parentJob — ПРИВЯЗАННОЕ поручение Kimi,
-  // перечислившее этот id в своих delegations (успешный обход: outgoingVerified=true). Возвращает карточку и её родителя.
-  const outgoing = id => {
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return null;
-    const hits = all.filter(c => c.j && c.j.id === id);
-    if (hits.length !== 1) return null;
-    const c = hits[0];
-    if (c.who === 'kimi' || c.j.from !== 'kimi') return null;
-    const parent = boundParent(c.j.parentJob);
-    if (!parent || parent.outgoingVerified !== true || !Array.isArray(parent.delegations) || !parent.delegations.includes(id)) return null;
-    return { c, parent };
-  };
-  const resultPath = c => {
-    const rf = c.j.resultFile;
-    if (typeof rf !== 'string' || !rf.trim()) return null;
-    return path.isAbsolute(rf) ? rf : path.join(path.dirname(c.file), rf);
-  };
-  const readable = c => { const p = resultPath(c); if (!p) return false; try { return fs.statSync(p).isFile() && (fs.readFileSync(p), true); } catch { return false; } };
-  // Л2 (круг 5, М1): результат ВЫДАН именно этому родителю — в карточке потомка есть отметка resultDeliveries, где to == номер
-  // родителя, at (момент выдачи) не раньше finishedAt потомка, а sha256 совпадает с sha ТЕКУЩЕГО результата карточки (выдан
-  // завершённый, не заменённый позже результат). «Ещё работает»/ошибка/выдача другому родителю такой отметки не создают.
-  const received = (parent, c) => {
-    const p = resultPath(c); if (!p) return false;
-    const fin = Date.parse(c.j.finishedAt); if (!Number.isFinite(fin)) return false;
-    let sha; try { sha = require('./result-receipt').sha256(fs.readFileSync(p, 'utf8')); } catch { return false; }
-    const dels = Array.isArray(c.j.resultDeliveries) ? c.j.resultDeliveries : [];
-    return dels.some(d => d && d.to === parent.id && d.sha256 === sha && Number.isFinite(Date.parse(d.at)) && Date.parse(d.at) >= fin);
-  };
-  const inboxAnswered = id => {
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) return false;
-    let e; try { e = JSON.parse(fs.readFileSync(path.join(state, 'inbox', id + '.json'), 'utf8').replace(/^﻿/, '')); } catch { return false; }
-    return !!e && e.author && e.author.kind === 'job' && (e.author.member === 'kimi' || e.author.from === 'kimi') &&
-      !!boundParent(e.author.id) && e.status === 'answered' && typeof e.answer === 'string' && !!e.answer.trim();
-  };
-  const checks = {
-    send: id => !!outgoing(id),
-    result: id => { const o = outgoing(id); return !!o && ['done', 'applied'].includes(o.c.j.status) && readable(o.c) && received(o.parent, o.c); },
-    team_ask: inboxAnswered,
-    cancel_child: id => { const o = outgoing(id); return !!o && ['cancelled', 'stop_confirmed'].includes(o.c.j.status) && !!o.c.j.stopConfirmed; },
-  };
-  for (const step of ['send', 'result', 'team_ask', 'cancel_child']) if (!checks[step](rec.jobs[step])) return false;
-  return true;
-}
-function acceptance(state) {
-  let rec; try { rec = JSON.parse(fs.readFileSync(acceptanceFile(state), 'utf8').replace(/^﻿/, '')); } catch { return null; }
-  if (!rec || rec.status !== 'passed' || rec.probe === true) return null;
-  if (!(rec.send === true && rec.result === true && rec.team_ask === true && rec.cancel_child === true)) return null;
-  const want = acceptanceBinding();
-  // team-v56 И1а (ревью Codex 4/Kimi 1/Gemini-А 1): если CLI не найден/identity бросил (cliSha256==null) — приёмка
-  // НЕДЕЙСТВИТЕЛЬНА ни при каком содержимом файла; артефакт с cliSha256:null тоже отвергается (не null===null).
-  if (want.cliSha256 == null) return null;
-  if (rec.cliSha256 == null || rec.cliSha256 !== want.cliSha256) return null;
-  if (rec.policy !== want.policy) return null;
-  if (rec.implHash !== want.implHash) return null;
-  if (JSON.stringify(rec.mcpTools) !== JSON.stringify(want.mcpTools)) return null;
-  if (JSON.stringify(rec.profileShas) !== JSON.stringify(want.profileShas)) return null;
-  if (JSON.stringify(rec.roles) !== JSON.stringify(want.roles)) return null;
-  if (!acceptanceJobs(state, rec, want)) return null;
-  return rec;
-}
-// team-v56 А5 (ревью Kimi №2): доказуемое снятие ИСХОДНОЙ (автоматической) паузы Kimi по журналу. Снять можно только когда
-// журнал содержит событие-основание добавления Kimi и после него никто не менял его паузу/состояние (ручная перепауза,
-// активация, удаление). Одного kind:'manual' и сравнения настенных часов недостаточно — проверяется фактическая история.
-// Уже active сохраняется (сюда не попадает); removed не оживляется; поздняя ручная пауза сохраняется (ok:false).
-// team-v56 И3 (ревью Codex 6): «исходной автоматической» считается только пауза с доказанным происхождением —
-// добавление Kimi действием автоматической миграции (team-v54-kimi/team-v56-kimi). Вручную добавленный/поставленный на
-// паузу Kimi (любое иное действие журнала) миграцией не снимается никогда.
-const AUTO_ADD = ['team-v54-kimi', 'team-v56-kimi'];
-function originalPauseRemovable(store) {
-  const hist = store.history();
-  let addIdx = -1;
-  for (let i = 0; i < hist.length; i++)
-    if (!hist[i].before?.members?.some(m => m.adapter === 'kimi-cli') && hist[i].after?.members?.some(m => m.adapter === 'kimi-cli')) addIdx = i;
-  if (addIdx < 0) return { ok: false, reason: 'нет события-основания добавления Kimi' };
-  if (!AUTO_ADD.includes(hist[addIdx].action)) return { ok: false, reason: 'Kimi добавлен не автоматической миграцией (действие ' + hist[addIdx].action + '): ручная пауза не снимается' };
-  const basePause = JSON.stringify(hist[addIdx].after.members.find(m => m.adapter === 'kimi-cli').pause);
-  for (let i = addIdx + 1; i < hist.length; i++) {
-    const k = hist[i].after?.members?.find(m => m.adapter === 'kimi-cli');
-    if (!k) return { ok: false, reason: 'Kimi удалён после добавления' };
-    // Событие смены ролей самого deploy паузу/состояние не трогает; любое изменение state/pause — поздняя ручная пауза/активация.
-    if (k.state !== 'paused' || JSON.stringify(k.pause) !== basePause) return { ok: false, reason: 'пауза/состояние Kimi менялись после добавления' };
-  }
-  return { ok: true, basis: { rev: hist[addIdx].rev, at: hist[addIdx].at, action: hist[addIdx].action } };
-}
-function forward(roster, { accepted = false, store = null } = {}) {
+function forward(roster, { preserveRoles = false, liftInitialPause = false } = {}) {
   const next = structuredClone(roster);
   if (!next.members.some(m => m.id === 'kimi' || m.adapter === 'kimi-cli')) next.members.push(member());
-  const kimi = next.members.find(m => m.adapter === 'kimi-cli');
-  if (kimi) {
-    // team-v56 И2 (ревью Kimi 2): БЕЗ действующей приёмки А3 не включаем ни writer, ни sends; ранее включённые права,
-    // привязанные к приёмке, отзываются, когда приёмка отсутствует/недействительна/сменился CLI (accepted=false → оба false).
-    // Идемпотентно: при уже выставленных ролях/состоянии снимок не меняется и редакция не растёт.
-    kimi.roles = { ...kimi.roles, writer: accepted === true, sends: accepted === true };
-    // А5: исходная пауза снимается только при живой приёмке И доказуемой исходной паузе (без поздней ручной/удаления).
-    if (accepted && kimi.state === 'paused' && store && originalPauseRemovable(store).ok) { kimi.state = 'active'; kimi.pause = null; }
+  const kimi = kimiMember(next);
+  if (kimi && kimi.state !== 'removed') {
+    if (!preserveRoles) Object.assign(kimi.roles, { writer: true, sends: true });
+    if (liftInitialPause) { kimi.state = 'active'; kimi.pause = null; }
   }
   const agy = next.members.find(m => m.adapter === 'agy-cli');
   if (agy) agy.mcp_allow = [...new Set([...(agy.mcp_allow || []), ...MASKS])];
@@ -171,10 +25,20 @@ function forward(roster, { accepted = false, store = null } = {}) {
 }
 const digest = roster => require('./kimi-launch').sha(JSON.stringify({ rev: roster.rev, phase: roster.phase, members: roster.members }));
 function target(state, current) {
-  const store = require('./members-store').create(state);
-  const next = forward(current, { accepted: !!acceptance(state), store });
-  if (!current.members.some(m => m.adapter === 'kimi-cli') && store.history().some(e => e.after?.members?.some(m => m.adapter === 'kimi-cli')))
-    next.members = next.members.filter(m => m.adapter !== 'kimi-cli');
+  const history = require('./members-store').create(state).history();
+  const kimi = kimiMember(current);
+  const added = history.findLast(e => kimiMember(e.after) && (!kimiMember(e.before) || kimiMember(e.before).state === 'removed'));
+  const preserveRoles = history.some(e => e.action === RIGHTS_MIGRATION) || (added?.action === 'add' && !!added.quote);
+  // Снимаем только стартовую паузу старого кода. Поздняя пауза, в том числе аварийная, остаётся в реестре.
+  const initialPause = added && ['init', 'team-v54-kimi', 'team-v56-kimi'].includes(added.action) && kimiMember(added.after).pause;
+  const stillInitial = initialPause && history.filter(e => e.rev >= added.rev).every(e => {
+    const saved = kimiMember(e.after);
+    return saved?.state === 'paused' && JSON.stringify(saved.pause) === JSON.stringify(initialPause);
+  });
+  const liftInitialPause = !preserveRoles && kimi?.state === 'paused' && (absent(state) || stillInitial);
+  const next = forward(current, { preserveRoles, liftInitialPause });
+  // После исключения участника не возвращаем его из шаблона.
+  if (!kimi && added) next.members = next.members.filter(m => m.adapter !== 'kimi-cli');
   return next;
 }
 // Миграции Kimi/v46 входят в проверенный снимок без смены исторической фазы.
@@ -183,6 +47,8 @@ function installTarget(state, current, release) {
   let next = target(state, current);
   const v46 = path.join(release, 'common/members-v46.js');
   if (fs.existsSync(v46)) next = require(v46).forward(next);
+  const route626 = path.join(release, 'common/members-route-626.js');
+  if (fs.existsSync(route626)) next = require(route626).forward(next);
   next.rev = current.rev + (JSON.stringify(next.members) !== JSON.stringify(current.members) ? 1 : 0);
   return next;
 }
@@ -220,20 +86,13 @@ function apply(state, expectedRev, proposed) {
   const store = require('./members-store').create(state), current = store.read({ initialize: false });
   if (expectedRev !== undefined && current.rev !== expectedRev) throw Error('Редакция реестра изменилась до миграции Kimi.');
   const next = proposed ? structuredClone(proposed) : target(state, current);
-  // Удалённого (в том числе из текущего снимка) не восстанавливать автоматически.
-  if (!current.members.some(m => m.adapter === 'kimi-cli') && store.history().some(e => e.after?.members?.some(m => m.adapter === 'kimi-cli')))
+  // Предложенный снимок установки также не должен возвращать исключённого участника.
+  if (proposed && !kimiMember(current) && store.history().some(e => kimiMember(e.after)))
     next.members = next.members.filter(m => m.adapter !== 'kimi-cli');
   if (next.phase === current.phase && JSON.stringify(next.members) === JSON.stringify(current.members)) return false;
-  // team-v56 А5 (ревью: расхождение №2): отдельное событие журнала активации v56, явно отличное от исторического
-  // team-v54-kimi (историческая миграция v54 остаётся воспроизводимой). Событие привязано к хешу целевого состава
-  // (rosterHash = digest(next) — включает роли writer/sends и state). Если Kimi перешёл из paused в active по живой
-  // приёмке — в журнал кладётся основание снятия исходной паузы (id/rev/действие события-основания), как требует замысел.
-  const curK = current.members.find(m => m.adapter === 'kimi-cli'), nextK = next.members.find(m => m.adapter === 'kimi-cli');
-  const unpaused = curK?.state === 'paused' && nextK?.state === 'active', sendsOn = nextK?.roles?.sends === true, writerOn = nextK?.roles?.writer === true;
-  const meta = { action: 'team-v56-kimi', who: 'deploy', rosterHash: digest(next),
-    reason: 'Kimi v56: запись (writer) ' + (writerOn ? 'включена после живой приёмки А3' : 'выключена до живой приёмки А3') + '; исходящие (sends) ' + (sendsOn ? 'включены после живой приёмки А3' : 'выключены до живой приёмки А3') +
-      (unpaused ? '; исходная пауза снята по журналу' : '; пауза сохранена до живой приёмки А3') };
-  if (unpaused) meta.pauseRemovalBasis = originalPauseRemovable(store).basis;
+  const kimi = kimiMember(next);
+  const meta = { action: RIGHTS_MIGRATION, who: 'deploy', rosterHash: digest(next),
+    reason: kimi ? 'Реестр Kimi: writer=' + kimi.roles.writer + ', sends=' + kimi.roles.sends + ', состояние ' + kimi.state : 'Миграция состава установки' };
   store.update(current.rev, n => { n.members = next.members; }, meta, { phase: next.phase }); return true;
 }
 function recorded(state) {
@@ -252,7 +111,7 @@ function emergencyPause(state, op) {
   if (op && !accepts(op, current)) return current;
   const m = current.members.find(m => m.adapter === 'kimi-cli'); if (!m || m.state === 'removed' || m.state === 'paused' && m.pause?.kind === 'manual') return current;
   const paused = structuredClone(current); delete paused.warning;
-  const k = paused.members.find(m => m.adapter === 'kimi-cli'); k.state = 'paused'; k.pause = member().pause; paused.rev++;
+  const k = paused.members.find(m => m.adapter === 'kimi-cli'); k.state = 'paused'; k.pause = manualPause(); paused.rev++;
   // Ожидаемый after фиксируется раньше write-ahead журнала: обрыв любого из файлов восстанавливаем.
   if (op) { op.recoveryRoster = paused; op.recovering = true; require('./team-git').atomic(recoveryFile(state), JSON.stringify(op)); }
   store.update(current.rev, n => { n.members = paused.members; }, { action: 'kimi-recovery', who: 'deploy', operation: op?.id || null, reason: 'Аварийная пауза; история сохранена, восстановление только совместимым кодом.' }, { phase: current.phase });
@@ -270,13 +129,24 @@ async function processTable() {
     try { resolve([].concat(JSON.parse(out)).map(p => ({ pid: p.ProcessId, ppid: p.ParentProcessId, name: p.Name, cmd: p.CommandLine, startedAt: p.Start }))); } catch (error) { reject(error); }
   }));
 }
-async function serverProcesses(state, deps = {}) {
-  const hold = require('./restart-hold'), rows = await (deps.processTable || processTable)();
+async function checkedProcessTable(scan) {
+  const rows = await scan();
   if (!Array.isArray(rows) || !rows.some(p => p.pid === process.pid) || rows.some(p => !Number.isInteger(p.pid) || p.pid < 0 || !Number.isInteger(p.ppid) || typeof p.name !== 'string') || new Set(rows.map(p => p.pid)).size !== rows.length) throw Error('Неполный снимок процессов: остановка старых серверов не доказана.');
+  return rows;
+}
+const isNode = p => /^node(?:\.exe)?$/i.test(p.name);
+const unreadableNode = rows => rows.find(p => isNode(p) && (!p.cmd || !Number.isFinite(Date.parse(p.startedAt))));
+async function serverProcesses(state, deps = {}) {
+  const hold = require('./restart-hold'), scan = deps.processTable || processTable;
+  let rows = await checkedProcessTable(scan);
+  // Windows может вернуть строку завершающегося Node без команды или времени запуска.
+  // Один повтор целого снимка. Сохранившаяся неполная строка по-прежнему блокирует установку.
+  if (unreadableNode(rows)) rows = await checkedProcessTable(scan);
+  const unreadable = unreadableNode(rows);
+  if (unreadable) throw Error('Не прочитана команда/отпечаток процесса Node: ' + unreadable.pid);
   const root = path.dirname(state), targets = new Map();
   for (const p of rows) {
-    if (!/^node(?:\.exe)?$/i.test(p.name)) continue;
-    if (!p.cmd || !Number.isFinite(Date.parse(p.startedAt))) throw Error('Не прочитана команда/отпечаток процесса Node: ' + p.pid);
+    if (!isNode(p)) continue;
     const refs = require('./cleanup').cmdPaths(p.cmd);
     if (refs.relative.some(x => /(^|[\\/])servers[\\/]/i.test(x))) throw Error('Относительная команда сервера: нельзя определить принадлежность процесса ' + p.pid);
     if (refs.abs.some(x => /[\\/]servers[\\/](?:[^\\/]+[\\/]index|[^\\/]+)\.js$/i.test(x) && require('./cleanup').refersTo(x, root))) targets.set(p.pid, p);
@@ -606,4 +476,4 @@ function failed(state, op, error) {
   require('./team-git').atomic(recoveryFile(state), JSON.stringify(op));
   emergencyPause(state, op);
 }
-module.exports = { member, MASKS, forward, target, installTarget, activationTarget, activation, digest, absent, apply, recorded, supported, compatible, emergencyPause, pending, install, complete, failed, stopServers, serverProcesses, installationBlockers, installBootAt, assertNoJobs, listText, listHash, newRecords, markOverriddenStopped, refusalText, deployGate, acceptance, acceptanceBinding, acceptanceFile, originalPauseRemovable, resilientCards };
+module.exports = { member, MASKS, forward, target, installTarget, activationTarget, activation, digest, absent, apply, recorded, supported, compatible, emergencyPause, pending, install, complete, failed, stopServers, serverProcesses, installationBlockers, installBootAt, assertNoJobs, listText, listHash, newRecords, markOverriddenStopped, refusalText, deployGate, resilientCards };

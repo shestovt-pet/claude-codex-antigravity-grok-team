@@ -148,7 +148,7 @@ test('О6: путь к Codex после обновления приложени�
   const codexApi = () => {
     const Module = require('module'), file = path.join(ROOT, 'servers/codex/index.js');
     const m = new Module(file, module); m.filename = file; m.paths = [...Module._nodeModulePaths(path.dirname(file)), path.join(ROOT, 'node_modules')];
-    const source = fs.readFileSync(file, 'utf8'), end = source.lastIndexOf('\n(async () => {');
+    const source = fs.readFileSync(file, 'utf8'), end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {'));
     assert(end > 0);
     m._compile(source.slice(0, end) + '\nmodule.exports = { currentBinary };', file);
     return m.exports;

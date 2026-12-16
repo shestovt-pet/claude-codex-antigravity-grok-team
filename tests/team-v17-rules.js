@@ -83,6 +83,21 @@ test('К5: вся памятка не больше 64 строк и 7587 зна�
   assert(lineCount(brief) <= 49 + 15, 'Превышен рост памятки по строкам');
   assert(brief.length <= 6087 + 1500, 'Превышен рост памятки по знакам');
 });
+test('route-626: доставляемая памятка направляет рутину в team_send без to', () => {
+  const fixture = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'routine-rules-'));
+  const git = (...args) => require('node:child_process').execFileSync('git', args, { cwd: fixture, stdio: 'pipe' });
+  git('init', '-b', 'main');
+  fs.mkdirSync(path.join(fixture, 'rules'));
+  for (const part of ['brief', 'common', 'claude']) fs.writeFileSync(path.join(fixture, 'rules', part + '.md'), read('rules/' + part + '.md'));
+  git('add', 'rules');
+  git('-c', 'user.name=Тест', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Правила');
+  const team = new (require('../common/team').Team)(fixture);
+  for (const part of ['brief', 'common', 'claude']) {
+    const rules = team.rules(part);
+    assert.match(rules, /Рутину — прочитать и пересказать файл.+team_send без to.+первой — локальная Qwen/);
+    assert.match(rules, /Сетку называй, когда важен исполнитель.+Названная сетка исполняет сама и на другую не подменяется, пока доступна/);
+  }
+});
 test('К6: запрещённые старые фразы отсутствуют во всех файлах rules/ и skill/', () => {
   const forbidden = [
     'Пользователь добавляет правило сам',

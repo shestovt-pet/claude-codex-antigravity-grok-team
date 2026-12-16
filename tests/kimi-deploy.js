@@ -1,6 +1,6 @@
 'use strict';
 const fs = require('fs'), path = require('path'), cp = require('child_process'), assert = require('assert/strict');
-const h = require('./fake-kimi'), f = h.setup(), members = require('../common/members'), migration = require('../common/members-kimi'), launch = require('../common/kimi-launch');
+const h = require('./fake-kimi'), f = h.setup(), members = require('../common/members'), migration = require('../common/members-kimi');
 const source = path.resolve(__dirname, '..'); let seq = 0;
 const meta = { action: 'test', who: 'claude', reason: 'проверка' };
 let latestLegacy;
@@ -15,55 +15,6 @@ const self = () => ({ pid: process.pid, ppid: process.ppid, name: 'node.exe', cm
 // По умолчанию 0 (детерминированно, без обращения к PowerShell): карточки, записанные позже 0, по перезагрузке не проходят.
 function deps(extra = {}) { const roster = require('../common/members-store').create(latestLegacy).read({ initialize: false }), target = migration.installTarget(latestLegacy, roster, source); return { proof: { sourceRegistryRev: roster.rev, sourceRegistryHash: migration.digest(roster), targetRoster: target, targetRegistryHash: migration.digest(target) }, processTable: async () => [self()], hold: { fingerprint: pid => ({ pid, startedAt: new Date().toISOString() }) }, bootAt: () => 0, ...extra }; }
 function git(root, ...args) { const r = cp.spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); }
-// team-v56 А5/И1: валидный артефакт живой приёмки А3, привязанный к хешам кандидата (migration.acceptanceBinding): CLI
-// (реальный бинарник-фикстура, cliSha256≠null), профили с MCP-инструментами, implHash реализации, mcpTools и ссылки на
-// настоящие завершённые карточки Kimi (jobs). Самодельный JSON без этих карточек приёмку не даёт.
-let kimiBinSet = false, kimiBin;
-function ensureKimiBinary() {
-  if (kimiBinSet) return;
-  kimiBin = path.join(f.root, 'kimi-fixture.bin'); fs.writeFileSync(kimiBin, 'FAKE-KIMI-BINARY-V56');
-  f.store.update(f.store.read().rev, n => { n.members.find(m => m.id === 'kimi').adapter_params.path = kimiBin; }, meta);
-  kimiBinSet = true;
-}
-// team-v56 К3 (ревью Kimi 1 круг 3): фикстуры воспроизводят НАСТОЯЩИЙ формат следов моста (не минимальные заглушки):
-//  — поручение-родитель Kimi в kimi-jobs с delegations/outgoingVerified (как пишет common() сервера Kimi);
-//  — дочерние карточки исходящих в codex-jobs: from='kimi', parentJob=родитель (как пишет servers/codex send/finish);
-//  — запись входящих дирижёру в inbox: автор-поручение Kimi, ответ (как пишет common/inbox.save).
-// Возвращает ссылки: send/result — исходящее поручение Kimi (done с читаемым результатом); cancel_child — отменённый
-// потомок Kimi (cancelled + stopConfirmed); team_ask — отвеченный запрос дирижёру.
-// team-v56 Л1/Л2 (ревью Kimi круг 4 → круг 5, М1): родитель-Kimi привязан к текущей приёмке — cli.sha256/implHash из
-// acceptanceBinding(b), startedAt не раньше начала приёмки; result подтверждён отметкой ВЫДАЧИ готового результата потомка
-// его родителю, которую сервер-получатель пишет в карточку ПОТОМКА (resultDeliveries { to, at ≥ finishedAt, sha }).
-const childDelivery = (parent, childFin, text) => [{ to: parent, at: new Date(Date.parse(childFin) + 1000).toISOString(), sha256: launch.sha(text) }];
-function acceptanceJobs(state, b) {
-  const parent = 'acc-kimi-' + (++seq), childSend = 'kimi-child-send-' + (++seq), childCancel = 'kimi-child-cancel-' + (++seq), ask = 'acc-ask-' + (++seq);
-  const childFin = new Date(Date.now() - 5000).toISOString(), parentFin = new Date().toISOString(), parentStart = new Date(Date.now() - 30000).toISOString();
-  const kd = path.join(state, 'kimi-jobs', parent); fs.mkdirSync(kd, { recursive: true });
-  fs.writeFileSync(path.join(kd, 'card.json'), JSON.stringify({ id: parent, status: 'done', from: 'claude', folder: f.folder, write: true, role: 'совет',
-    mcpPolicy: 'project', mcpServers: ['codex'], outgoingVerified: true, outgoingCount: 2, delegations: [childSend, childCancel],
-    cli: { path: 'kimi', sha256: b.cliSha256 }, implHash: b.implHash,
-    startedAt: parentStart, finishedAt: parentFin, exitCode: 0, resultFile: parent + '.result.txt', resultSha256: 'x', voteEligible: false,
-    stopConfirmed: { basis: 'процесс завершён; дерево отсутствует', at: parentFin } }));
-  fs.writeFileSync(path.join(kd, parent + '.result.txt'), 'итог приёмочного исполнения Kimi');
-  const cd = path.join(state, 'codex-jobs'); fs.mkdirSync(cd, { recursive: true });
-  const childText = 'результат исходящего поручения Kimi';
-  fs.writeFileSync(path.join(cd, childSend + '.result.txt'), childText);
-  fs.writeFileSync(path.join(cd, childSend + '.json'), JSON.stringify({ id: childSend, status: 'done', from: 'kimi', parentJob: parent, threadId: 't',
-    finishedAt: childFin, exitCode: 0, resultFile: childSend + '.result.txt', resultDeliveries: childDelivery(parent, childFin, childText) }));
-  fs.writeFileSync(path.join(cd, childCancel + '.json'), JSON.stringify({ id: childCancel, status: 'cancelled', from: 'kimi', parentJob: parent,
-    stopReason: 'cancel', finishedAt: childFin, stopConfirmed: { basis: 'процесс завершён; дерево отсутствует', at: childFin } }));
-  const idir = path.join(state, 'inbox'); fs.mkdirSync(idir, { recursive: true });
-  fs.writeFileSync(path.join(idir, ask + '.json'), JSON.stringify({ id: ask, at: new Date().toISOString(), status: 'answered',
-    text: 'вопрос дирижёру из приёмки', refs: [], work: null, author: { kind: 'job', id: parent, member: 'kimi', from: 'claude' }, answer: 'ответ дирижёра', deadline: null }));
-  return { send: childSend, result: childSend, team_ask: ask, cancel_child: childCancel };
-}
-function writeAcceptance(state, patch = {}) {
-  ensureKimiBinary();
-  const b = migration.acceptanceBinding();
-  fs.writeFileSync(migration.acceptanceFile(state), JSON.stringify({ status: 'passed', send: true, result: true, team_ask: true, cancel_child: true,
-    policy: b.policy, roles: b.roles, profileShas: b.profileShas, cliSha256: b.cliSha256, implHash: b.implHash, mcpTools: b.mcpTools,
-    startedAt: new Date(Date.now() - 60000).toISOString(), jobs: acceptanceJobs(state, b), at: new Date().toISOString(), ...patch }));
-}
 h.run([
   ['v55: поручение до миграции/раннего return не меняет hold, claims и миграцию', async () => {
     // install-gate-simple: барьер видит только живое — поручение с живым процессом (номер этого процесса теста).
@@ -116,8 +67,8 @@ h.run([
   }],
   ['миграция expected_rev, before/журнал, идемпотентность; removed не воскресает', () => {
     const state = legacy(), store = require('../common/members-store').create(state); assert.throws(() => migration.apply(state, 99), /Редакция/);
-    assert(migration.apply(state, 0)); const now = store.read(); assert.equal(now.phase, 'A'); assert.equal(now.members.find(m => m.id === 'kimi').state, 'paused');
-    assert(!migration.apply(state, now.rev)); assert(store.history().some(e => e.action === 'team-v56-kimi' && !e.before.members.some(m => m.id === 'kimi')));
+    assert(migration.apply(state, 0)); const now = store.read(); assert.equal(now.phase, 'A'); assert.equal(now.members.find(m => m.id === 'kimi').state, 'active');
+    assert(!migration.apply(state, now.rev)); assert(store.history().some(e => e.action === 'kimi-rights-628' && !e.before.members.some(m => m.id === 'kimi')));
     store.update(now.rev, n => { n.members.find(m => m.id === 'kimi').state = 'removed'; }, meta); assert(!migration.apply(state)); assert.equal(store.read().members.find(m => m.id === 'kimi').state, 'removed');
     const masks = store.read().members.find(m => m.id === 'antigravity').mcp_allow; assert(migration.MASKS.every(m => masks.includes(m))); assert(!masks.includes('kimi/kimi_cancel'));
   }],
@@ -134,7 +85,10 @@ h.run([
       await assert.rejects(() => migration.install(state, source, d), /restart-hold сохранён/);
       assert(migration.pending(state)); const hold = require('../common/restart-hold'); assert.equal(hold.resolved(state, { fingerprint: () => null }), false);
       assert.throws(() => hold.assertAdmitted(state, {}), /Миграция Kimi/);
-      const op = await migration.install(state, source, deps()); assert(op); assert.equal(require('../common/members-store').create(state).read().members.find(m => m.id === 'kimi').state, 'paused');
+      const op = await migration.install(state, source, deps()); assert(op);
+      const kimi = require('../common/members-store').create(state).read().members.find(m => m.id === 'kimi');
+      assert.equal(kimi.state, 'paused'); assert.equal(kimi.pause.kind, 'manual');
+      assert.equal(kimi.roles.writer, true); assert.equal(kimi.roles.sends, true);
       let ready = false; await migration.complete(state, op, async () => { ready = true; }, deps()); assert(ready); assert(!migration.pending(state));
     }
   }],
@@ -200,7 +154,12 @@ h.run([
       assert.equal(migration.digest(store.history()[0].after), migration.digest(saved.before));
       const op = await migration.install(state, source, deps());
       await migration.complete(state, op, async () => {}, deps()); assert(!migration.pending(state));
-      assert.equal(migration.digest(store.read({ initialize: false })), migration.digest(op.targetRoster));
+      const restored = store.read({ initialize: false });
+      assert.equal(migration.digest(restored), migration.digest(op.recoveryRoster));
+      assert.equal(restored.rev, op.targetRoster.rev + 1);
+      const kimi = restored.members.find(m => m.id === 'kimi');
+      assert.equal(kimi.state, 'paused'); assert.equal(kimi.pause.kind, 'manual');
+      assert.equal(kimi.roles.writer, true); assert.equal(kimi.roles.sends, true);
     }
   }],
   ['сбой записи complete или снятия hold оставляет восстановимую операцию', async () => {
@@ -221,6 +180,27 @@ h.run([
     let rows = [self(), row(701, root, 'team'), row(702, root, 'codex'), row(703, path.join(path.dirname(f.root), 'unrelated-' + seq), 'team')];
     await migration.stopServers(state, { processTable: async () => rows, stop: async pid => { stopped.push(pid); rows = rows.filter(p => p.pid !== pid); } });
     assert.deepEqual(stopped, [701, 702]); assert(rows.some(p => p.pid === 703));
+  }],
+  ['снимок с неполной строкой Node повторяется один раз; сохраняется проверка нового снимка', async () => {
+    const state = legacy();
+    const incomplete = { pid: 725, ppid: 1, name: 'node.exe', cmd: null, startedAt: self().startedAt };
+    const server = { ...incomplete, pid: 726, cmd: 'node "' + path.join(path.dirname(state), 'servers/team/index.js') + '"' };
+    let reads = 0;
+    const complete = await migration.serverProcesses(state, {
+      processTable: async () => ++reads === 1 ? [self(), incomplete] : [self(), server],
+    });
+    assert.equal(reads, 2);
+    assert.deepEqual(complete.targets, [server]);
+    reads = 0;
+    await assert.rejects(() => migration.serverProcesses(state, {
+      processTable: async () => { reads++; return [self(), incomplete]; },
+    }), /Не прочитана команда\/отпечаток процесса Node: 725/);
+    assert.equal(reads, 2);
+    reads = 0;
+    await assert.rejects(() => migration.serverProcesses(state, {
+      processTable: async () => ++reads === 1 ? [self(), incomplete] : [],
+    }), /Неполный снимок процессов/);
+    assert.equal(reads, 2);
   }],
   ['повторно открытый сервер и неполный снимок не дают публиковать реестр', async () => {
     const state = legacy(), old = { pid: 711, ppid: 1, name: 'node.exe', startedAt: '2026-01-01T00:00:00Z', cmd: 'node "' + path.join(path.dirname(state), 'live', 'a'.repeat(40), 'servers/team/index.js') + '"' };
@@ -264,113 +244,6 @@ h.run([
     const agy = require('../common/agy-tools'); for (const name of ['kimi_send', 'kimi_result', 'kimi_status']) assert(agy.allowed({ name }, ['kimi/' + name])); assert(agy.forbidden({ name: 'kimi_send' }, []));
     assert(!require('../common/member-clients').all().some(c => c.id === 'kimi'));
     const yaml = require('../common/dsh-config').render('', source, f.root, process.execPath); assert.match(yaml, /serverName: kimi|"serverName":\s*"kimi"/);
-  }],
-  ['А5/И2/И3: без приёмки нет ни writer, ни sends; приёмка даёт права и снимает исходную паузу; поздняя/ручная пауза сохраняется; смена CLI отзывает права', () => {
-    // 1) И2 (ревью Kimi 2): БЕЗ живой приёмки А3 миграция НЕ включает ни writer, ни sends; Kimi остаётся на паузе.
-    const state = legacy(), store = require('../common/members-store').create(state), before = store.read().rev;
-    assert(migration.apply(state, before));
-    let k = store.read().members.find(m => m.id === 'kimi');
-    assert.equal(k.roles.writer, false, 'writer выключен до приёмки'); assert.equal(k.roles.sends, false, 'sends выключен до приёмки');
-    assert.equal(k.roles.voter, true); assert.equal(k.roles.receives, true);
-    assert.equal(k.state, 'paused'); assert.equal(k.pause.kind, 'manual');
-    assert(!migration.apply(state, store.read().rev), 'идемпотентно без приёмки');
-    const t0 = migration.installTarget(state, store.read(), source).members.find(m => m.id === 'kimi');
-    assert.equal(t0.roles.writer, false); assert.equal(t0.roles.sends, false); assert.equal(t0.state, 'paused');
-    // 2) Появилась живая приёмка А3 (привязана к хешам кандидата) → миграция включает writer+sends и снимает исходную паузу,
-    // кладя в журнал основание (id/rev события-основания).
-    writeAcceptance(state);
-    assert(migration.apply(state, store.read().rev), 'приёмка даёт изменение: writer+sends + активность');
-    k = store.read().members.find(m => m.id === 'kimi');
-    assert.equal(k.roles.writer, true, 'writer включён после приёмки'); assert.equal(k.roles.sends, true, 'sends включён после приёмки');
-    assert.equal(k.state, 'active', 'исходная пауза снята'); assert.equal(k.pause, null);
-    const ev = store.history().at(-1); assert(ev.pauseRemovalBasis && Number.isInteger(ev.pauseRemovalBasis.rev), 'основание снятия паузы в журнале');
-    assert(!migration.apply(state, store.read().rev), 'идемпотентно после активации');
-    // 3) Поздняя ручная пауза (после авто-добавления Kimi) сохраняется: приёмка её не снимает, но права-способности включаются.
-    const state2 = legacy(), store2 = require('../common/members-store').create(state2);
-    assert(migration.apply(state2, store2.read().rev));
-    store2.update(store2.read().rev, n => { const m = n.members.find(x => x.id === 'kimi'); m.state = 'paused'; m.pause = { kind: 'manual', scope: 'participant', since: new Date(Date.now() + 1000).toISOString(), until: null, next_probe: null }; }, { action: 'team_word', who: 'user', reason: 'ручная пауза Kimi' });
-    writeAcceptance(state2); migration.apply(state2, store2.read().rev);
-    const k2 = store2.read().members.find(m => m.id === 'kimi');
-    assert.equal(k2.state, 'paused', 'поздняя ручная пауза сохранена, несмотря на приёмку'); assert.equal(k2.roles.sends, true, 'sends как способность всё же включён');
-    // 3b) И3 (ревью Codex 6): Kimi ДОБАВЛЕН вручную (не авто-миграцией) сразу на паузе — приёмка его не активирует НИКОГДА.
-    const state3b = legacy(), store3b = require('../common/members-store').create(state3b);
-    store3b.update(store3b.read().rev, n => { n.members.push(migration.member()); }, { action: 'team_word', who: 'user', reason: 'ручное добавление Kimi на паузе' });
-    writeAcceptance(state3b);
-    migration.apply(state3b, store3b.read().rev);
-    const k3b = store3b.read().members.find(m => m.id === 'kimi');
-    assert.equal(k3b.state, 'paused', 'ручной добавленный Kimi приёмкой не активируется (не авто-миграция)');
-    assert.equal(migration.originalPauseRemovable(store3b).ok, false, 'ручное добавление — пауза не снимается');
-    // 4) И1: непривязанная/поддельная приёмка (probe, чужая версия, неполные шаги, cliSha256=null/чужой, implHash/mcpTools/jobs) активацию не даёт.
-    const state3 = legacy(), store3 = require('../common/members-store').create(state3);
-    assert(migration.apply(state3, store3.read().rev));
-    for (const bad of [{ probe: true }, { policy: 'kimi-material-v0' }, { team_ask: false }, { roles: { writer: true, sends: false } },
-        { cliSha256: null }, { cliSha256: '0'.repeat(64) }, { implHash: 'подделка' }, { mcpTools: [] }, { profileShas: {} }, { jobs: {} }, { jobs: { send: 'нет-карточки', result: 'нет', team_ask: 'нет', cancel_child: 'нет' } }]) {
-      writeAcceptance(state3, bad); assert(!migration.apply(state3, store3.read().rev), 'непривязанная приёмка не активирует: ' + JSON.stringify(bad));
-      assert.equal(store3.read().members.find(m => m.id === 'kimi').state, 'paused');
-      assert.equal(migration.acceptance(state3), null, 'acceptance() отвергает: ' + JSON.stringify(bad));
-    }
-    // 4a) К3 (ревью Kimi 1 круг 3): каждая ссылка привязана к фактической операции по следам моста (from/parentJob/delegations,
-    // завершение+результат, отмена+stopConfirmed, inbox-ответ). Корректный набор — действителен; реюз и посторонняя карточка — нет.
-    writeAcceptance(state3); assert(migration.acceptance(state3), 'корректный набор ссылок приёмки действителен');
-    const good = JSON.parse(fs.readFileSync(migration.acceptanceFile(state3), 'utf8')).jobs;
-    // Одна завершённая карточка во всех полях — недействительна: result(done)/cancel_child(cancelled)/team_ask(inbox) различимы по роли.
-    writeAcceptance(state3, { jobs: { send: good.result, result: good.result, team_ask: good.result, cancel_child: good.result } });
-    assert.equal(migration.acceptance(state3), null, 'одна карточка во все поля — недействительна');
-    // Посторонняя завершённая карточка независимого ревью Kimi (своё поручение, from=claude, без делегаций) — не исходящее Kimi.
-    const revId = 'acc-review-' + (++seq), rd = path.join(state3, 'kimi-jobs', revId); fs.mkdirSync(rd, { recursive: true });
-    fs.writeFileSync(path.join(rd, revId + '.result.txt'), 'ПРИНЯТО');
-    fs.writeFileSync(path.join(rd, 'card.json'), JSON.stringify({ id: revId, status: 'done', from: 'claude', voteEligible: true, outgoingVerified: true, delegations: [], finishedAt: new Date().toISOString(), exitCode: 0, resultFile: revId + '.result.txt' }));
-    writeAcceptance(state3, { jobs: { ...good, send: revId } });
-    assert.equal(migration.acceptance(state3), null, 'посторонняя завершённая карточка ревью в поле send — недействительна');
-    // 4a') Л1 (ревью Kimi круг 4): ссылки привязаны к ТЕКУЩЕЙ приёмке (CLI/реализация/время начала). Патчим карточку
-    // родителя приёмки и проверяем, что каждая развязка делает приёмку null.
-    writeAcceptance(state3); assert(migration.acceptance(state3), 'корректный набор с привязкой и следом действителен');
-    const recL = JSON.parse(fs.readFileSync(migration.acceptanceFile(state3), 'utf8'));
-    const cFile = path.join(state3, 'codex-jobs', recL.jobs.send + '.json'), cOrig = fs.readFileSync(cFile, 'utf8');
-    const childOfSend = JSON.parse(cOrig);
-    const pFile = path.join(state3, 'kimi-jobs', childOfSend.parentJob, 'card.json'), pOrig = fs.readFileSync(pFile, 'utf8');
-    const patchParent = patch => { const pc = JSON.parse(pOrig); Object.assign(pc, patch); fs.writeFileSync(pFile, JSON.stringify(pc)); };
-    patchParent({ cli: { path: 'kimi', sha256: '0'.repeat(64) } }); assert.equal(migration.acceptance(state3), null, 'Л1: операция при другой привязке CLI недействительна');
-    patchParent({ implHash: 'подделка' }); assert.equal(migration.acceptance(state3), null, 'Л1: операция при другой реализации недействительна');
-    patchParent({ startedAt: new Date(Date.parse(recL.startedAt) - 1000).toISOString() }); assert.equal(migration.acceptance(state3), null, 'Л1: операция до начала приёмки недействительна');
-    fs.writeFileSync(pFile, pOrig); assert(migration.acceptance(state3), 'восстановленная привязка снова действительна');
-    // 4a'') Л2 (ревью круг 5, М1): result действителен ТОЛЬКО по отметке ВЫДАЧИ готового результата этому родителю в карточке
-    // ПОТОМКА (resultDeliveries { to, at ≥ finishedAt, sha }). Патчим карточку потомка и проверяем сценарии замечания.
-    const childFin = childOfSend.finishedAt, parentId = childOfSend.parentJob;
-    const childSha = launch.sha(fs.readFileSync(path.join(state3, 'codex-jobs', childOfSend.resultFile), 'utf8'));
-    const patchChild = dels => { const cc = JSON.parse(cOrig); cc.resultDeliveries = dels; fs.writeFileSync(cFile, JSON.stringify(cc)); };
-    const goodAt = new Date(Date.parse(childFin) + 1000).toISOString();
-    // Ранний вызов «ещё работает»/ошибка/нет повторного запроса → отметки выдачи нет → недействительна.
-    patchChild([]); assert.equal(migration.acceptance(state3), null, 'Л2: потомок завершён, но готовый результат родителю не выдан — недействительна');
-    patchChild(undefined); assert.equal(migration.acceptance(state3), null, 'Л2: без отметки выдачи — недействительна');
-    // Выдано ДРУГОМУ родителю → недействительна.
-    patchChild([{ to: 'иной-родитель', at: goodAt, sha256: childSha }]); assert.equal(migration.acceptance(state3), null, 'Л2: результат выдан другому родителю — недействительна');
-    // Выдача раньше завершения потомка → недействительна.
-    patchChild([{ to: parentId, at: new Date(Date.parse(childFin) - 1000).toISOString(), sha256: childSha }]); assert.equal(migration.acceptance(state3), null, 'Л2: выдача раньше finishedAt потомка — недействительна');
-    // sha не совпадает с текущим результатом карточки (результат заменён позже) → недействительна.
-    patchChild([{ to: parentId, at: goodAt, sha256: '0'.repeat(64) }]); assert.equal(migration.acceptance(state3), null, 'Л2: sha отметки не совпадает с результатом карточки — недействительна');
-    // Готовый результат выдан этому родителю после завершения потомка, sha совпадает → действительна.
-    patchChild([{ to: parentId, at: goodAt, sha256: childSha }]); assert(migration.acceptance(state3), 'Л2: результат выдан родителю после завершения потомка — действительна');
-    fs.writeFileSync(cFile, cOrig); assert(migration.acceptance(state3), 'восстановленная отметка выдачи снова действительна');
-    // 4b) И1а: нет CLI (identity бросает) → приёмка недействительна при любом содержимом файла.
-    writeAcceptance(state3);
-    const prevPath = f.store.read().members.find(m => m.id === 'kimi').adapter_params.path;
-    f.store.update(f.store.read().rev, n => { n.members.find(m => m.id === 'kimi').adapter_params.path = path.join(f.root, 'нет-такого-cli.bin'); }, meta);
-    try { assert.equal(migration.acceptance(state3), null, 'без CLI приёмка недействительна'); }
-    finally { f.store.update(f.store.read().rev, n => { n.members.find(m => m.id === 'kimi').adapter_params.path = prevPath; }, meta); }
-    // 5) И2-матрица: смена CLI инвалидирует приёмку → ранее включённые writer/sends отзываются.
-    const state5 = legacy(), store5 = require('../common/members-store').create(state5);
-    assert(migration.apply(state5, store5.read().rev)); writeAcceptance(state5); assert(migration.apply(state5, store5.read().rev));
-    let k5 = store5.read().members.find(m => m.id === 'kimi');
-    assert.equal(k5.roles.writer, true); assert.equal(k5.roles.sends, true); assert.equal(k5.state, 'active');
-    const otherBin = path.join(f.root, 'kimi-other.bin'); fs.writeFileSync(otherBin, 'OTHER-KIMI-BINARY');
-    f.store.update(f.store.read().rev, n => { n.members.find(m => m.id === 'kimi').adapter_params.path = otherBin; }, meta);
-    try {
-      assert.equal(migration.acceptance(state5), null, 'приёмка недействительна при смене CLI');
-      assert(migration.apply(state5, store5.read().rev), 'смена CLI меняет снимок (отзыв прав)');
-      k5 = store5.read().members.find(m => m.id === 'kimi');
-      assert.equal(k5.roles.writer, false, 'writer отозван при смене CLI'); assert.equal(k5.roles.sends, false, 'sends отозван при смене CLI');
-    } finally { f.store.update(f.store.read().rev, n => { n.members.find(m => m.id === 'kimi').adapter_params.path = kimiBin; }, meta); }
   }],
   ['install-gate-simple: ворота установки видят только живое; мёртвое, завершённое, admission, замки мёртвых владельцев не выводятся и слова не требуют', () => {
     const wl = require('../common/write-lock'), crypto = require('crypto');
@@ -722,15 +595,16 @@ h.run([
   ['нормативные документы не содержат старых отрицаний возможностей Kimi; подложенный абзац обнаруживается (А1–А3/А5)', () => {
     // team-v56: действующие нормативные разделы описывают Kimi как полноправного участника. Запрещённые старые формулировки
     // возможностей (а не история lessons/фикстуры) не должны встречаться. Отрицательная проверка подкладывает абзац в каждый вид документа.
-    const DOCS = ['rules/common.md', 'rules/roles.md', 'rules/claude.md', 'skill/helpers/SKILL.md', 'README.md', 'docs/architecture.md'];
+    const DOCS = ['rules/common.md', 'rules/roles.md', 'rules/claude.md', 'rules/brief.md', 'rules/fallback.md', 'rules/instructions.md', 'skill/helpers/SKILL.md', 'README.md', 'docs/architecture.md'];
     const FORBIDDEN = ['sends=false/writer=false', 'sends=false, writer=false', 'Исходящих Kimi нет', 'Исходящие от Kimi не сделаны',
-      'Только новые поручения без записи', 'write=true/full_access=true/continue_id отвергаются', 'Kimi не клиент и не отправитель', 'Чат-клиента Kimi и его MCP-профиля нет'];
+      'Только новые поручения без записи', 'write=true/full_access=true/continue_id отвергаются', 'Kimi не клиент и не отправитель', 'Чат-клиента Kimi и его MCP-профиля нет',
+      'Запись и исходящие ждут живой приёмки', 'до живой приёмки', 'После живой приёмки исходящих'];
     const scan = text => FORBIDDEN.filter(p => text.includes(p));
     for (const file of DOCS) { const found = scan(fs.readFileSync(path.join(source, file), 'utf8')); assert.equal(found.length, 0, file + ': ' + found.join(' | ')); }
     // Отрицательный контроль: подложенный старый абзац обнаруживается в каждом виде документа.
     for (const file of DOCS) { const poisoned = fs.readFileSync(path.join(source, file), 'utf8') + '\nИсходящих Kimi нет; Kimi не клиент и не отправитель.\n'; assert(scan(poisoned).length >= 1, file); }
     // Действующие документы утверждают полноправность: запись и исходящие Kimi присутствуют хотя бы в основных разделах.
-    assert(fs.readFileSync(path.join(source, 'rules/common.md'), 'utf8').includes('полноправный участник'));
+    assert(fs.readFileSync(path.join(source, 'rules/common.md'), 'utf8').includes('Права на запись и исходящие задаёт реестр'));
     assert(fs.readFileSync(path.join(source, 'skill/helpers/SKILL.md'), 'utf8').includes('sends=true, writer=true'));
   }],
   ['публичная выгрузка текущего дерева: обезличенные фикстуры и длина памятки', () => {

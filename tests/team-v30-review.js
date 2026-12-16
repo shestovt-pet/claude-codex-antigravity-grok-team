@@ -19,7 +19,7 @@ function releaseFiles(release) {
   const roster = require('../common/members-v46').forward(members.snapshot());
   for (const name of members.serversForInstall(roster)) f.write(path.join(release, 'servers', name, 'index.js'),
     'const app = require(' + JSON.stringify(path.join(root, 'servers', name, 'index.js')) + ');' +
-    (name === 'team' ? 'app.server.connect(new (require(' + JSON.stringify(require.resolve('@modelcontextprotocol/sdk/server/stdio.js')) + ').StdioServerTransport)());' : name === 'kimi' ? 'app.start();' : ''));
+    (name === 'team' ? 'app.server.connect(new (require(' + JSON.stringify(require.resolve('@modelcontextprotocol/sdk/server/stdio.js')) + ').StdioServerTransport)());' : 'app.start();'));
   f.write(path.join(release, 'common/access.js'), 'module.exports = require(' + JSON.stringify(path.join(root, 'common/access.js')) + ');');
 }
 function releaseCli(root) { return path.join(v43.release(root, 'c'.repeat(40)), 'tools', 'deploy.js'); }

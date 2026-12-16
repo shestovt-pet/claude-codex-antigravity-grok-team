@@ -9,7 +9,12 @@ function duration(ms) {
   return [h ? h + ' ч' : '', m ? m + ' мин' : '', s + ' с'].filter(Boolean).join(' ');
 }
 
-function participant(assistant) { try { return require('./members').all().find(m => m.title === assistant)?.id; } catch { return 'unknown'; } }
+function participant(assistant) {
+  try {
+    const members = require('./members'), server = assistant === 'Claude-исполнитель' ? 'claude' : assistant.toLowerCase();
+    return members.receiver(server, members.all())?.id || members.all().find(m => m.title === assistant)?.id;
+  } catch { return 'unknown'; }
+}
 
 function format(assistant, job = {}, body = '', next = 'Проверьте результат.') {
   const elapsed =
@@ -47,6 +52,7 @@ function format(assistant, job = {}, body = '', next = 'Проверьте ре�
     !summary ? require('./provenance').format(job, (assistant === 'Grok' ? 'grok' : participant(assistant)) || 'unknown') : '',
     require('./progress').progress(job),
     require('./text-format').warning(job),
+    job.status !== 'waiting_quota' && job.routeFailure?.reset ? 'Сброс квоты: ' + job.routeFailure.reset : '',
     body,
     job.stopUnconfirmed && normalized ? 'ОСТАНОВКА НЕ ПОДТВЕРЖДЕНА: проверьте оставшийся процесс исполнителя.' : '',
     job.write && job.status === 'done' ? 'ИЗМЕНЕНИЯ УЖЕ ВНЕСЕНЫ в ' + (job.folder || job.cwd) : '',

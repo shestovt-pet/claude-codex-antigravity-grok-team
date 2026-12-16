@@ -4,6 +4,7 @@ const provenance = require('../../common/provenance');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { z } = require('zod');
+const reroute = require('../../common/reroute');
 const fs = require('fs'),
   path = require('path'),
   os = require('os'),
@@ -12,7 +13,7 @@ const { spawn, execFileSync } = require('child_process');
 const { stateDir, canon } = require('../../common/paths'),
   locks = require('../../common/locks');
 const { format } = require('../../common/format');
-const { readCard, logFailure, guarded } = require('../../common/cards');
+const { readCard, readJobCard, logFailure, guarded } = require('../../common/cards');
 const access = require('../../common/access');
 const restartHold = require('../../common/restart-hold');
 let restartServer;
@@ -21,7 +22,7 @@ function admitExecution() {
   restartServer ||= restartHold.server(stateDir, 'claude');
   restartHold.assertAdmitted(stateDir, restartServer);
 }
-const VERSION = '0.5.9',
+const VERSION = require('../../package.json').version,
   dir = path.resolve(process.env.MOST_CLAUDE_JOBS_DIR || path.join(stateDir, 'claude-jobs'));
 fs.mkdirSync(dir, { recursive: true });
 const active = new Map(),
@@ -70,6 +71,7 @@ function file(id) {
   return fs.existsSync(bundle) || !fs.existsSync(legacy) ? bundle : legacy;
 }
 function save(j) {
+  reroute.tag(j);
   const p = file(j.id),
     tmp = p + '.' + randomUUID() + '.tmp';
   fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -85,8 +87,8 @@ function save(j) {
     }
   } catch (e) { try { fs.unlinkSync(tmp); } catch {} throw e; }
 }
-function load(id) {
-  const job = readCard(file(id));
+function load(id, retryMissingBundle = false) {
+  const job = (retryMissingBundle ? readJobCard : readCard)(file(id));
   if (job.resultFile) job.resultFile = require('../../common/team-store').resultPath(job, dir);
   return job;
 }
@@ -101,8 +103,8 @@ async function mutate(id, fn) {
     return j;
   } finally { await l.release(); }
 }
-async function normalized(id) {
-  let j = load(id);
+async function normalized(id, retryMissingBundle = false) {
+  let j = load(id, retryMissingBundle);
   if (access.guest()) return j;
   if (['running', 'cancelling', 'stop_unconfirmed'].includes(j.status) && (await locks.ownerState(j.owner)) === 'dead')
     j = await mutate(id, async (c) => {
@@ -153,7 +155,9 @@ function parseResult(text) {
   let found = null;
   for (const line of t.split(/\r?\n/)) {
     const s = line.trim(); if (!s) continue;
-    try { const e = JSON.parse(s); if (e?.type === 'result' && typeof e.result === 'string') found = e.result; } catch {}
+    try { const e = JSON.parse(s);
+      if (e.type === 'error' || e.type === 'turn.failed' || e.is_error)
+        job.providerFailure = require('../../common/route-failure').provider(e.error || e) || job.providerFailure; if (e?.type === 'result' && typeof e.result === 'string') found = e.result; } catch {}
   }
   return found;
 }
@@ -204,16 +208,18 @@ async function execute(job, folderLock) {
     try { textFormat.cleanup({ dir: formatDir }); }
     catch (e) { formatResult = { ...(formatResult || {}), formatCheck: 'неполная: ошибка уборки снимка: ' + e.message }; }
   }
+  let answerModel;
   let child, buffer = '', errors = '', completed = false, finalText = null, done = false, timer, poll;
   function line(s) {
     try {
       const e = JSON.parse(s);
+      answerModel = provenance.claudeModel(e, answerModel);
       if (Array.isArray(e.permission_denials)) job.permissionDenials = e.permission_denials;
       if (e.type === 'result' && typeof e.result === 'string') { finalText = e.result; completed = true; const t = require('../../common/usage').genericTokens(e.usage); if (t) job.tokens = { ...(job.tokens || {}), ...t }; }
       if (e.type === 'tool_call') provenance.observe(job, 'claude', { toolNames: [e.tool] });
     } catch {}
   }
-  async function finish(code, error) {
+  async function finish(code, error, launchError = false, signal) {
     if (done) return;
     done = true;
     clearTimeout(timer);
@@ -232,6 +238,14 @@ async function execute(job, folderLock) {
         clearFormat();
       }
       await mutate(job.id, (c) => {
+        if (c.routeId && c.stopConfirmed && ['failed', 'rerouted'].includes(c.status) && c.routeFailure) {
+          c.lateResult = { at: new Date().toISOString(), exitCode: code, completed: !!completed };
+          return;
+        }
+        const routeFailure = require('../../common/route-failure');
+        if (!c.stopReason && (error || code !== 0 || !completed))
+          routeFailure.record(c, launchError ? routeFailure.make('launch') : job.providerFailure || routeFailure.provider(error || errors) ||
+            (routeFailure.execDead(code, signal) ? routeFailure.make('exec_dead') : null));
         if (job.write && formatResult) Object.assign(c, formatResult);
         if (!writes) { c.writes = null; c.writesUnknown = 'список записанных файлов не составлен'; }
         else if (c.writes !== null) {
@@ -240,6 +254,7 @@ async function execute(job, folderLock) {
           c.writes = [...byPath.values()];
         }
         c.provenance = provenance.forJob(job, 'claude');
+        if (completed && code === 0 && !error && !c.stopReason) provenance.report(c, 'claude', answerModel, 'assistant.message.model');
         c.permissionDenials = job.permissionDenials || [];
         c.finishedAt = new Date().toISOString();
         c.exitCode = code;
@@ -298,7 +313,11 @@ async function execute(job, folderLock) {
     const reason = !currentBinary() ? 'не найден claude.exe'
       : availableHelp === null ? 'не удалось проверить флаги claude.exe (нет ответа на --help)'
       : 'нет обязательных флагов claude.exe: ' + missing.join(', ');
-    await mutate(job.id, c => { c.status = 'failed'; c.error = 'Claude-исполнитель не запущен: ' + reason + '.'; c.finishedAt = new Date().toISOString(); });
+    await mutate(job.id, c => {
+      c.status = 'failed'; c.error = 'Claude-исполнитель не запущен: ' + reason + '.'; c.finishedAt = new Date().toISOString();
+      const failure = require('../../common/route-failure');
+      failure.record(c, failure.make('launch', reason));
+    });
     await execution.release();
     if (folderLock) await folderLock.release();
     return;
@@ -371,8 +390,8 @@ async function execute(job, folderLock) {
     }));
     child.stderr.on('data', guarded((d) => (errors = (errors + d).slice(-6000))));
     child.stdin.on('error', () => {});
-    child.on('error', guarded((e) => finish(null, e.message)));
-    child.on('close', guarded((code) => finish(code)));
+    child.on('error', guarded((e) => finish(null, e.message, true)));
+    child.on('close', guarded((code, signal) => finish(code, null, false, signal)));
     await mutate(job.id, (c) => { c.childPid = child.pid; c.childStartedAt = new Date().toISOString(); });
     if (done) return;
     // Срок процесса при запуске = deadline − сейчас (если задан), иначе «нет срока» (null).
@@ -439,13 +458,17 @@ async function send(a) {
   const support = require('../../common/brief-support');
   const extra = support.text(support.support(a.folder, a.opora));
   if (extra) a.text = (a.text || '') + extra;
-  if (!currentBinary() && !access.guest()) throw Error('Исполнитель Claude не найден. Укажите CLAUDE_PATH.');
+  if (!currentBinary() && !access.guest()) throw require('../../common/route-failure').error('launch', 'Исполнитель Claude не найден. Укажите CLAUDE_PATH.');
   if (require('../../common/user-word').mode().active) throw Error('Claude-исполнитель недоступен в запасном режиме (Claude отвалился).');
   if (closing) throw Error('Сервер останавливается.');
   // team-v63 (п.5/п.19): действующая отметка «лимит исчерпан» — не запускаем CLI (в т.ч. на продолжении); force — всегда.
   if (a.force !== true && !access.guest()) {
     const qm = require('../../common/quota-mark').blocked(list());
-    if (qm.blocked) return reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('Claude', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.');
+    if (qm.blocked) {
+      const failure = require('../../common/route-failure');
+      return { ...reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('Claude', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.'),
+        _meta: { routeFailure: failure.make(qm.kind === 'balance' ? 'no_money' : 'quota', undefined, qm.reset) } };
+    }
   }
   // team-v63 (п.1/п.16): вложения читаются сейчас; гостю без полного доступа — только из его папки поручения.
   const _att = require('../../common/attachments');
@@ -549,6 +572,7 @@ async function queue() {
   if (access.guest() || scanning || closing) return;
   scanning = true;
   try {
+    if (!currentBinary()) await reroute.unavailableQueue(list(), mutate);
     await require('../../common/progress').longRunning('Claude', list(), mutate);
     for (const j of list()) {
       if (['queued', 'waiting_quota'].includes(j.status) && require('../../common/chain-deadline').parentTerminal(j)) {
@@ -580,7 +604,7 @@ async function queue() {
       let folderLock = null;
       try {
         if (j.write) {
-          folderLock = await writeLock.acquire(j.folder, { jobId: j.id });
+          folderLock = await writeLock.acquire(j.folder, { jobId: j.id, routeId: j.routeId });
           if (!folderLock.ok) { folderLock = null; continue; }
           const fref = writeFolder.refusal(j.folder, { client: j.from, guest: j.from !== 'claude', fullAccess: fullAccessAllowed(j), owner: j.ownerLabel });
           if (fref) {
@@ -614,8 +638,8 @@ async function queue() {
 }
 const server = new McpServer({ name: 'claude', version: VERSION }, require('../../common/server-instructions').options('claude'));
 function register(name, title, description, inputSchema, fn) {
-  if (!access.offered('claude', name)) return;
-  server.registerTool(name, { title, description, inputSchema: require('../../common/schema').compatible(inputSchema) }, async (a) => {
+  if (name === 'claude_send') inputSchema.reroute = z.boolean().optional().describe('Отключить автоматическую переброску для этого поручения.');
+  const run = reroute.declare('claude', name, inputSchema, async a => {
     try {
       // team-v62 (взгляд участников): обработчику нужно перенесённое состояние — дождёмся конца первичной миграции (с
       // пределом). initialize/tools/list сюда не попадают. По превышении — понятный текст с предложением повторить.
@@ -630,9 +654,11 @@ function register(name, title, description, inputSchema, fn) {
     } catch (e) {
       let j = { id: a.id, status: 'failed' };
       try { if (a.id) j = { ...load(a.id), status: 'failed' }; } catch {}
-      return reply(j, 'Ошибка: ' + require('../../common/errors').errorText(e), 'Исправьте причину и повторите запрос.', true);
+      return require('../../common/route-failure').attach(reply(j, 'Ошибка: ' + require('../../common/errors').errorText(e), 'Исправьте причину и повторите запрос.', true), e);
     }
   });
+  if (access.offered('claude', name))
+    server.registerTool(name, { title, description, inputSchema: require('../../common/schema').compatible(inputSchema) }, run);
 }
 register('claude_send', 'Поручить Claude-исполнителю', 'Начать отдельное разовое поручение Claude Code (отдельный сеанс, не чат). Запись — как у Codex; Bash — только с полным доступом.', {
   folder: z.string().optional().describe('Абсолютная папка проекта; для роли «совет»/«текст» без записи необязательна — мост берёт служебную папку.'),
@@ -657,8 +683,8 @@ register('claude_result', 'Результат Claude-исполнителя', '�
   from_char: z.number().int().min(0).default(0).describe('Начальный символ.'),
 }, async ({ id, wait_sec, from_char }) => {
   const end = Date.now() + wait_sec * 1000;
-  let j = await normalized(id);
-  while (j.status === 'running' && Date.now() < end) { await sleep(100); j = await normalized(id); }
+  let j = await normalized(id, true);
+  while (j.status === 'running' && Date.now() < end) { await sleep(100); j = await normalized(id, true); }
   return view(j, from_char);
 });
 register('claude_cancel', 'Отменить Claude-исполнителя', 'Остановить поручение.', { id: z.string().describe('Номер поручения.') }, async (a) => {
@@ -694,8 +720,19 @@ async function shutdown() {
   while (active.size && Date.now() < end) await sleep(100);
   process.exit(0);
 }
-(async () => {
+let embedded;
+function routeInit() {
+  return embedded ||= reroute.embeddedRestart('claude').then(value => {
+    restartServer = value;
+    if (value) {
+      void queue().catch(logFailure);
+      setInterval(guarded(queue), Math.min(30000, Number(process.env.MOST_QUEUE_TICK_MS || 1000))).unref();
+    }
+  });
+}
+async function start() {
   restartServer = access.guest() ? null : restartHold.serverAsync(stateDir, 'claude');
+  reroute.bind('claude', restartServer);
   process.stdin.on('close', guarded(shutdown));
   const owner = await locks.startOwner({ version: VERSION, file: __filename });
   if (!owner.ok) throw Error('Не удалось открыть канал владельца.');
@@ -716,4 +753,6 @@ async function shutdown() {
       setInterval(guarded(queue), Math.min(30000, Number(process.env.MOST_QUEUE_TICK_MS || 1000))).unref();
     }
   })().catch(logFailure);
-})().catch((e) => { logFailure(e); process.exit(1); });
+}
+if (require.main === module) start().catch(e => { logFailure(e); process.exit(1); });
+module.exports = { routeInit, start };

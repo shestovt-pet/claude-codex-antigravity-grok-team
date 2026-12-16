@@ -171,7 +171,7 @@ if (process.argv.includes('--team-server')) {
     const m = new Module(file, module); m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
     // Якорь по началу строки: бутстрап сервера — `(async () => {` без отступа. Без `\n` lastIndexOf ловил вложенный
     // `  (async () => {` внутри бутстрапа (team-v62) и резал исходник посреди него (Unexpected end of input).
-    const end = source.lastIndexOf('\n(async () => {'); assert(end > 0);
+    const end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {')); assert(end > 0);
     const nativeRequire = m.require.bind(m);
     // DeepSeek запускает тот же fake-codex через обёртку протокола, без настоящего dsh.
     if (who === 'deepseek') m.require = id => id === 'child_process' ? { ...cp, spawn: (_bin, _args, opts) => {

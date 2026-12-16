@@ -6,10 +6,10 @@ function setup() {
     MOST_KIMI_WORK_ROOT: path.join(root, 'copies'), MOST_KIMI_TEMP_ROOT: path.join(root, 'temp'), MOST_CODEX_JOBS_DIR: '', MOST_CODEX_ARCHIVE_DIR: '', MOST_PROBE_ONLY: '1' });
   fs.mkdirSync(state, { recursive: true }); const folder = path.join(root, 'material'); fs.mkdirSync(folder); fs.writeFileSync(path.join(folder, 'data.txt'), 'исходный материал');
   const store = require('../common/members-store').create(state); store.read();
-  function active(on = true) { store.update(store.read().rev, n => { const m = n.members.find(m => m.id === 'kimi'); m.adapter_params.path = process.execPath; m.state = on ? 'active' : 'paused'; m.pause = on ? null : require('../common/members-kimi').member().pause; }, { action: 'test', who: 'claude', reason: 'проверка' }); }
-  // team-v56 А1: включение возможностей Kimi (writer/sends) в тестовом реестре — боевой реестр остаётся без них до этапа включения ролей.
+  function active(on = true) { store.update(store.read().rev, n => { const m = n.members.find(m => m.id === 'kimi'); m.adapter_params.path = process.execPath; m.state = on ? 'active' : 'paused'; m.pause = on ? null : { kind: 'manual', scope: 'participant', since: new Date().toISOString(), until: null, next_probe: null }; }, { action: 'test', who: 'claude', reason: 'проверка' }); }
+  // Тесты профилей и отказов задают отдельные сочетания способностей в изолированном реестре.
   function roles(patch) { store.update(store.read().rev, n => { Object.assign(n.members.find(m => m.id === 'kimi').roles, patch); }, { action: 'test', who: 'claude', reason: 'роли для теста' }); }
-  function probe() { const cli = require('../common/kimi-launch').identity(process.execPath); const p = { ...cli, version: '2.5.3', policy: require('../common/kimi-launch').POLICY, status: 'passed', delivery: true, parsing: true, detection: true }; fs.writeFileSync(path.join(state, 'kimi-compatibility.json'), JSON.stringify(p)); return p; }
+  function probe() { const cli = require('../common/kimi-launch').identity(process.execPath); const p = { ...cli, version: '2.7.2', policy: require('../common/kimi-launch').POLICY, status: 'passed', delivery: true, parsing: true, detection: true, mcp: true }; fs.writeFileSync(path.join(state, 'kimi-compatibility.json'), JSON.stringify(p)); return p; }
   return { root, state, folder, store, active, roles, probe };
 }
 async function run(tests) {
@@ -39,14 +39,18 @@ async function client(f, client = 'claude', extra = {}) {
   return c;
 }
 function cards(f) { const dir = path.join(f.state, 'kimi-jobs'); return fs.existsSync(dir) ? fs.readdirSync(dir).filter(n => fs.existsSync(path.join(dir, n, 'card.json'))).map(n => JSON.parse(fs.readFileSync(path.join(dir, n, 'card.json'), 'utf8'))) : []; }
-async function wait(f, id) {
-  const end = Date.now() + 30000;
+async function wait(f, id, timeout = 30000) {
+  const end = Date.now() + timeout;
   while (Date.now() < end) { const j = cards(f).find(j => j.id === id); if (j && !['queued', 'running', 'cancelling'].includes(j.status)) return j; await new Promise(r => setTimeout(r, 50)); }
   throw Error('Нет конечного состояния ' + id);
 }
 const text = r => (r.content || []).map(c => c.text || '').join('\n');
+// Kimi CLI 2.7.2 передаёт toolTimeoutMs в SDK отдельно от startupTimeoutMs.
+function callMcp(client, entry, name, args) {
+  return client.callTool({ name, arguments: args }, undefined, { timeout: entry.toolTimeoutMs ?? 60000 });
+}
 async function fake() {
-  if (process.argv.includes('--version')) { process.stdout.write('kimi 2.5.3\n'); return; }
+  if (process.argv.includes('--version')) { process.stdout.write('kimi 2.7.2\n'); return; }
   if (process.argv.includes('--help')) { process.stdout.write('fake kimi: -m --output-format stream-json -p\n'); return; }
   const argv = process.argv.slice(2), prompt = argv[argv.indexOf('-p') + 1];
   const name = /most-kimi-task-[a-zA-Z0-9_-]+\.md/.exec(prompt)?.[0]; assert(name);
@@ -54,7 +58,13 @@ async function fake() {
   const sha = require('../common/kimi-launch').sha;
   // team-v56 А1: профиль передаётся через --agent-file; инструменты берём из него. Фиксируем профиль и очищенную среду CLI.
   const agentFile = argv.includes('--agent-file') ? argv[argv.indexOf('--agent-file') + 1] : null;
-  const tools = []; if (agentFile && fs.existsSync(agentFile)) for (const line of fs.readFileSync(agentFile, 'utf8').split('\n')) { const m = /^\s*-\s*([A-Za-z]+)\s*$/.exec(line); if (m) tools.push(m[1]); }
+  const tools = []; if (agentFile && fs.existsSync(agentFile)) for (const line of fs.readFileSync(agentFile, 'utf8').split('\n')) { const m = /^\s*-\s*([A-Za-z0-9_]+)\s*$/.exec(line); if (m) tools.push(m[1]); }
+  // 2.7.2: наличие имени в agent-file ещё не делает схему доступной модели.
+  const configFile = path.resolve('.kimi-code/mcp.json');
+  const servers = fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile)).mcpServers : {};
+  const visible = (s, tool) => process.env.KIMI_CODE_TRUST_WORKSPACE === '1' &&
+    process.env.KIMI_CODE_EXPERIMENTAL_TOOL_SELECT === '1' && servers[s]?.deferred === true &&
+    servers[s].enabledTools.includes(tool) && tools.includes('mcp__' + s + '__' + tool);
   fs.writeFileSync(path.join(process.env.TEMP, 'observed.json'), JSON.stringify({ argv, effort: process.env.KIMI_MODEL_THINKING_EFFORT, cwd: process.cwd(), env: { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR },
     agentFile, agentSha256: agentFile && fs.existsSync(agentFile) ? sha(fs.readFileSync(agentFile)) : null, tools, inputSha256: sha(input), tail: input.includes('КОНТРОЛЬНЫЙ ХВОСТ'), bytes: Buffer.byteLength(input),
     hasPath: !!process.env.PATH, secret: process.env.FAKE_SECRET_V56 || null, authority: process.env.MOST_AUTHORITY || null, nodeOptions: process.env.NODE_OPTIONS || null, trust: process.env.KIMI_CODE_TRUST_WORKSPACE || null, mostKeys: Object.keys(process.env).filter(k => /^MOST_/i.test(k)).sort() }));
@@ -67,9 +77,26 @@ async function fake() {
   const deliveryMark = deliveryMatches.length ? deliveryMatches[deliveryMatches.length - 1] : null;
   if (deliveryMark) {
     const out = e => process.stdout.write(JSON.stringify(e) + '\n');
-    out({ role: 'meta', type: 'system.version', version: '2.5.3' });
+    out({ role: 'meta', type: 'system.version', version: '2.7.2' });
     out({ role: 'assistant', tool_calls: [{ type: 'function', function: { name: 'Read' } }] });
     out({ role: 'assistant', content: process.env.MOST_FAKE_PROBE_FAIL === 'delivery' ? 'метку не нашёл' : deliveryMark[1] });
+    return;
+  }
+  if (input.includes('загрузи объявленный инструмент статуса DeepSeek')) {
+    const out = e => process.stdout.write(JSON.stringify(e) + '\n');
+    out({ role: 'meta', type: 'system.version', version: process.env.MOST_FAKE_PROBE_FAIL === 'version' ? '2.7.3' : '2.7.2' });
+    if (!visible('deepseek', 'deepseek_status')) { out({ role: 'assistant', content: 'Не вижу MCP' }); return; }
+    const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+    const client = new Client({ name: 'probe-test', version: '1' });
+    try {
+      await client.connect(new StdioClientTransport(servers.deepseek));
+      const response = await callMcp(client, servers.deepseek, 'deepseek_status', {});
+      const content = response.content[0].text;
+      out({ role: 'assistant', tool_calls: [{ id: 'm1', function: { name: 'mcp__deepseek__deepseek_status' } }] });
+      out({ role: 'tool', tool_call_id: 'm1', content });
+      out({ role: 'assistant', content });
+    } finally { await client.close(); }
     return;
   }
   const scenario = /FAKE:([a-z-]+)/.exec(input)?.[1] || 'success';
@@ -82,7 +109,7 @@ async function fake() {
   if (scenario === 'broken') { process.stdout.write('{bad\n'); return; }
   if (scenario === 'model-error') { process.stdout.write(fs.readFileSync(path.join(__dirname, 'fixtures/kimi/model-error.ndjson'))); process.stderr.write(fs.readFileSync(path.join(__dirname, 'fixtures/kimi/model-error.stderr.txt'))); process.exitCode = 7; return; }
   // team-v60: исчерпан 5-часовой лимит подписки Kimi — провайдерская строка в stderr и код 1 (как у живого kimi.exe).
-  if (scenario === 'quota') { emit({ role: 'meta', type: 'system.version', version: '2.5.3' }); process.stderr.write("error: failed to run prompt: provider.api_error: You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.\n"); process.exitCode = 1; return; }
+  if (scenario === 'quota') { emit({ role: 'meta', type: 'system.version', version: '2.7.2' }); process.stderr.write("error: failed to run prompt: provider.api_error: You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.\n"); process.exitCode = 1; return; }
   if (['wire-quota', 'log-quota', 'wire-rate', 'wire-old-quota'].includes(scenario)) {
     const jobId = name.slice('most-kimi-task-'.length, -'.md'.length);
     const wd = scenario === 'wire-quota' ? 'wd_hashed' : 'wd_' + jobId + '_abc';
@@ -111,13 +138,13 @@ async function fake() {
   // Обычный сбой без признаков квоты и код 1 — должен остаться failed с «код 1».
   if (scenario === 'fail-code') { process.stderr.write('error: failed to run prompt: internal error\n'); process.exitCode = 1; return; }
   // team-v61 (п.1): слово «quota» в ТЕКСТЕ ОТВЕТА (parsed.text) при обычном сбое не делает квоту — должно остаться failed.
-  if (scenario === 'text-quota') { emit({ role: 'meta', type: 'system.version', version: '2.5.3' }); emit({ role: 'assistant', content: 'The quota column stores a number; rate limit of the table is irrelevant.' }); process.stderr.write('error: failed to run prompt: internal error\n'); process.exitCode = 1; return; }
+  if (scenario === 'text-quota') { emit({ role: 'meta', type: 'system.version', version: '2.7.2' }); emit({ role: 'assistant', content: 'The quota column stores a number; rate limit of the table is irrelevant.' }); process.stderr.write('error: failed to run prompt: internal error\n'); process.exitCode = 1; return; }
   if (scenario === 'wait' || scenario === 'child' || scenario === 'late') {
     if (scenario === 'child') {
       const child = require('child_process').spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
       fs.writeFileSync(path.join(process.env.TEMP, 'child.json'), JSON.stringify({ pid: child.pid, ppid: process.pid }));
     }
-    emit({ role: 'meta', type: 'system.version', version: '2.5.3' });
+    emit({ role: 'meta', type: 'system.version', version: '2.7.2' });
     if (scenario === 'late') emit({ role: 'assistant', content: 'НЕ ПРИНЯТО: 1 блокирующих' });
     setInterval(() => {}, 1000); return;
   }
@@ -125,14 +152,14 @@ async function fake() {
     const m = JSON.parse(/Карта оригинал → копия:\n(\[[\s\S]*\])\s*$/.exec(input)[1]); fs.writeFileSync(path.join(m[0].copy, 'data.txt'), 'подмена');
   }
   if (scenario === 'refuse' || scenario === 'exit') {
-    emit({ role: 'meta', type: 'system.version', version: '2.5.3' }); emit({ role: 'assistant', content: 'ПРИНЯТО' });
+    emit({ role: 'meta', type: 'system.version', version: '2.7.2' }); emit({ role: 'assistant', content: 'ПРИНЯТО' });
     emit({ role: 'assistant', content: 'НЕ ПРИНЯТО: 1 блокирующих' }); if (scenario === 'exit') process.exitCode = 9; return;
   }
   // team-v56 А1: писатель правит оригиналы по карте абсолютных путей. Запись/запуск программы — только если профиль их
   // разрешил (tool_calls сохраняются как доказательство). write-quota: частичная запись и ошибка/квота уже запущенного писателя.
-  if (scenario === 'write' || scenario === 'program' || scenario === 'write-quota') {
+  if (scenario === 'write' || scenario === 'program' || ['write-quota', 'write-fail'].includes(scenario)) {
     const targets = JSON.parse(/Целевые пути \(абсолютные\):\n(\[[\s\S]*\])\s*$/.exec(input)[1]);
-    emit({ role: 'meta', type: 'system.version', version: '2.5.3' });
+    emit({ role: 'meta', type: 'system.version', version: '2.7.2' });
     // team-v56 А2: подсказка продолжения — структурированный session_id (+ неисполняемая строка command/content).
     emit({ role: 'meta', type: 'session.resume_hint', session_id: 'session_fixture', command: 'kimi -r session_fixture', content: 'To resume: kimi -r session_fixture' });
     // Продолжение (--session) не получает профиль/agent-file: право записи помнит сам сеанс, поэтому пишем и без tools,
@@ -140,16 +167,62 @@ async function fake() {
     const isCont = argv.includes('--session');
     if (tools.includes('Write') || isCont) { emit({ role: 'assistant', tool_calls: [{ type: 'function', function: { name: 'Write' } }] }); fs.writeFileSync(path.join(targets[0], isCont ? 'kimi-continued.txt' : 'kimi-wrote.txt'), isCont ? 'KIMI_CONTINUED_V56' : 'KIMI_WROTE_V56'); }
     if (scenario === 'program' && tools.includes('Bash')) { emit({ role: 'assistant', tool_calls: [{ type: 'function', function: { name: 'Bash' } }] }); fs.writeFileSync(path.join(targets[0], 'kimi-program.txt'), 'KIMI_PROGRAM_V56'); }
-    if (scenario === 'write-quota') { emit({ role: 'assistant', content: 'Частично выполнено' }); process.stderr.write('error: quota exceeded\n'); process.exitCode = 1; return; }
+    if (['write-quota', 'write-fail'].includes(scenario)) { emit({ role: 'assistant', content: 'Частично выполнено' }); process.stderr.write(scenario === 'write-quota' ? 'error: quota exceeded\n' : 'error: unfinished write\n'); process.exitCode = 1; return; }
     emit({ role: 'assistant', content: 'ПРИНЯТО: запись выполнена' }); return;
   }
   // team-v56 А3: исходящее поручение через проектный MCP. Если конфиг и доверие есть (совет/текст), имитируем вызов
   // codex_send: создаём дочернюю карточку codex с parentJob из служебной среды MCP (ровно семь полей jobEnv). Для роли
   // «проверка» конфига и доверия нет — делегирование недоступно (CODEX_SEND_UNAVAILABLE).
+  if (scenario === 'round') {
+    const entry = servers.deepseek;
+    const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+    const client = new Client({ name: 'kimi-test', version: '2.7.2' });
+    const times = [];
+    const call = async (name, args) => {
+      assert(visible('deepseek', name));
+      emit({ role: 'assistant', tool_calls: [{ id: name, function: { name: 'mcp__deepseek__' + name, arguments: JSON.stringify(args) } }] });
+      // Проверяем каждый вызов с пределом CLI по умолчанию, включая повторы и result.
+      const start = Date.now();
+      const reply = await callMcp(client, {}, name, args);
+      const ms = Date.now() - start;
+      times.push({ name, ms });
+      assert(ms < 60000, name + ': ' + ms + ' мс');
+      emit({ role: 'tool', tool_call_id: name, content: text(reply) });
+      return reply;
+    };
+    emit({ role: 'meta', type: 'system.version', version: '2.7.2' });
+    try {
+      await client.connect(new StdioClientTransport(entry), { timeout: entry.startupTimeoutMs });
+      const args = { role: 'совет', task: 'Короткий ответ', reroute: false };
+      const start = Date.now(), sent = await call('deepseek_send', args), elapsed = Date.now() - start;
+      assert(!sent.isError && elapsed < 60000, text(sent));
+      assert.match(text(sent), /В ОЧЕРЕДИ/);
+      const id = /Номер поручения: ([a-f0-9-]+)/.exec(text(sent))[1];
+      const request_id = /ID запроса .*?: (kimi-[a-f0-9]+)/.exec(text(sent))[1];
+      // До ответа send основной сервер в этой пробе ещё не запущен.
+      fs.writeFileSync(path.join(process.env.TEMP, 'queued.json'), JSON.stringify({ id, elapsed }));
+      for (const retry of [args, { ...args, request_id }]) {
+        const same = await call('deepseek_send', retry);
+        assert(!same.isError && text(same).includes(id), text(same));
+      }
+      const conflict = await call('deepseek_send', { ...args, request_id, task: 'Другой вопрос' });
+      assert(conflict.isError && text(conflict).includes('REQUEST_ID_CONFLICT'), text(conflict));
+      const result = await call('deepseek_result', { id, wait_sec: 30 });
+      assert.match(text(result), /ОТВЕТ ПОЛУЧЕН/);
+      assert.match(text(result), /ОК/);
+      const again = await call('deepseek_send', { reroute: false, task: args.task, role: args.role });
+      assert(!again.isError && text(again).includes('возвращено прежнее поручение ' + id +
+        ' (те же аргументы в том же поручении)'), text(again));
+      fs.writeFileSync(path.join(process.env.TEMP, 'times.json'), JSON.stringify(times));
+      emit({ role: 'assistant', content: 'ОК ' + id });
+    } finally { await client.close(); }
+    return;
+  }
   if (scenario === 'delegate') {
-    emit({ role: 'meta', type: 'system.version', version: '2.5.3' });
+    emit({ role: 'meta', type: 'system.version', version: '2.7.2' });
     const mcpFile = path.join(process.cwd(), '.kimi-code', 'mcp.json'), trust = process.env.KIMI_CODE_TRUST_WORKSPACE;
-    if (fs.existsSync(mcpFile) && trust === '1') {
+    if (visible('codex', 'codex_send') && visible('codex', 'codex_result')) {
       const cfg = JSON.parse(fs.readFileSync(mcpFile, 'utf8')), codex = cfg.mcpServers.codex, parent = codex.env.MOST_JOB_ID;
       const childDir = path.join(codex.env.MOST_STATE_DIR, 'codex-jobs'); fs.mkdirSync(childDir, { recursive: true });
       const childId = 'kimi-child-' + parent.slice(0, 8);
@@ -167,12 +240,12 @@ async function fake() {
   }
   // team-v56 А2: чтение с сохранением session.resume_hint для продолжения читателя (--session), без записи.
   if (scenario === 'read-session') {
-    emit({ role: 'meta', type: 'system.version', version: '2.5.3' });
+    emit({ role: 'meta', type: 'system.version', version: '2.7.2' });
     emit({ role: 'meta', type: 'session.resume_hint', session_id: 'read_fixture', command: 'kimi -r read_fixture' });
     emit({ role: 'assistant', content: argv.includes('--session') ? 'ПРОДОЛЖЕНО: чтение продолжено' : 'ПРИНЯТО: материал прочитан' });
     return;
   }
-  const bytes = fs.readFileSync(path.join(__dirname, 'fixtures/kimi/success.ndjson'));
+  const bytes = Buffer.from(fs.readFileSync(path.join(__dirname, 'fixtures/kimi/success.ndjson'), 'utf8').replace('2.5.3', '2.7.2'));
   for (let i = 0; i < bytes.length; i += 7) process.stdout.write(bytes.subarray(i, i + 7));
 }
 // Подмены только тестового сервера: реальные MCP, замки и дочерние процессы остаются.
@@ -261,4 +334,4 @@ if (require.main === module) {
   } }).catch(e => { console.error(e); process.exit(1); });
   else fake().catch(e => { console.error(e); process.exit(1); });
 }
-module.exports = { setup, run, client, cards, wait, text };
+module.exports = { setup, run, client, cards, wait, text, callMcp };

@@ -165,4 +165,12 @@ function journalEvidence(sessionId, dir = profilesDir()) {
   } catch { return null; }
 }
 const journalModel = (id, dir) => journalEvidence(id, dir)?.model || null;
-module.exports = { profilesDir, generate, profileName, profileModel, modelFor, sessionModel, sessionEvidence, journalModel, journalEvidence, zstdFrames, DEEPSEEK_ROUTES, MODEL_ENV };
+// Сохранённые голоса до 629 использовали для доказательства маршрута старые имена полей.
+function reviewRoute(j) {
+  const family = require('./model-family').family;
+  if (!Object.hasOwn(j, 'routeModelConfirmed')) return j.modelConfirmed === true && family(j.reportedModel) === 'deepseek';
+  return j.routeModelConfirmed === true && j.routeModel === j.launchModel && j.launchModel === j.model &&
+    family(j.routeModel) === 'deepseek' && (j.modelEvidence === 'projection' ||
+      DEEPSEEK_ROUTES.some(r => j.modelEvidence === 'provider_route:' + r + ' (requested model)'));
+}
+module.exports = { reviewRoute, profilesDir, generate, profileName, profileModel, modelFor, sessionModel, sessionEvidence, journalModel, journalEvidence, zstdFrames, DEEPSEEK_ROUTES, MODEL_ENV };

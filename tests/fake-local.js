@@ -35,7 +35,7 @@ async function start(observe) {
     }
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({
-      model: 'иная-модель-из-ответа',
+      model: task === 'Извлеките число' ? 'иная-модель-из-ответа' : body.model,
       choices: [{ message: { content: body.response_format && task !== 'Неверный JSON' ? '{"number":42}' : 'Число: 42',
         reasoning_content: 'скрытое рассуждение' } }],
       usage: { prompt_tokens: 120, completion_tokens: 16,

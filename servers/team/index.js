@@ -3,9 +3,10 @@
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { z } = require('zod');
+const reroute = require('../../common/reroute');
 const { Team } = require('../../common/team'),
   { format } = require('../../common/format');
-const server = new McpServer({ name: 'team', version: '0.5.9' }, require('../../common/server-instructions').options('team')),
+const server = new McpServer({ name: 'team', version: require('../../package.json').version }, require('../../common/server-instructions').options('team')),
   team = new Team();
 const fromRegistry = fn => { try { const v = fn(); return Array.isArray(v) && v.length ? [...new Set(v)] : null; } catch { return null; } };
 // Списки допустимых значений — ровно из реестра на момент старта; если реестр не читается,
@@ -284,7 +285,9 @@ register(
   },
   (a) => require('../../common/scenario-manager').command(a),
 );
+reroute.tools(server, 'team');
 if (require.main === module) {
+  reroute.bind('team');
   // team-v63 (п.18): взводим барьер первичной миграции СИНХРОННО до server.connect — чтобы вызов инструмента, пришедший
   // между connect() и .then(start()), не проскочил мимо барьера (started ещё не выставлен в start()).
   try { require('../../common/state-migration').arm(); } catch {}
@@ -302,16 +305,16 @@ if (require.main === module) {
         .then(() => { if (!require('../../common/access').guest() && process.env.MOST_PROBE_ONLY !== '1') {
           try { require('../../common/members').store().read(); } catch (e) { console.error(e.message); }
         } })
-        .then(() => require('../../common/restart-hold').cleanup(require('../../common/paths').stateDir))
+        .then(() => { if (process.env.MOST_PROBE_ONLY !== '1' && !require('../../common/access').guest()) return require('../../common/restart-hold').cleanup(require('../../common/paths').stateDir); })
         .catch((e) => console.error(e));
     })
     // team-v10 Р5: новый сервер после установки с перезапуском сам выполняет уборку.
-    .then(() => { setTimeout(() => team.afterDeploy(600000).catch(() => {}), 5000).unref(); })
+    .then(() => { if (process.env.MOST_PROBE_ONLY !== '1' && !require('../../common/access').guest()) setTimeout(() => team.afterDeploy(600000).catch(() => {}), 5000).unref(); })
     // team-v59 (часть 3, дополнение 2): авто-уборка конечных карточек старше недели — в фоне, после ответа на initialize,
     // не задерживая инструменты, не чаще раза в сутки. Проба установки записей не трогает.
     // team-v62 (взгляд участников): уборки читают перенесённое состояние (карточки, отметки процессов) — запускаем их
     // только ПОСЛЕ завершения первичной миграции (waitPrimary; при неприменимой миграции — сразу).
-    .then(() => { if (process.env.MOST_PROBE_ONLY !== '1') setTimeout(() => { require('../../common/state-migration').waitPrimary().then(() => {
+    .then(() => { if (!require('../../common/access').guest() && process.env.MOST_PROBE_ONLY !== '1') setTimeout(() => { require('../../common/state-migration').waitPrimary().then(() => {
       // install-gate-simple (24.11.2026): мёртвые поручения закрываются, замки мёртвых владельцев снимаются — при запуске
       // и раз в сутки, в фоне (снимок процессов асинхронный). Живое не трогается. Только у сервера чата, не у гостя.
       try { if (!require('../../common/access').guest()) require('../../common/dead-jobs').schedule(require('../../common/paths').stateDir); } catch {}

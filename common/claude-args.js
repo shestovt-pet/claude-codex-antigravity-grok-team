@@ -42,7 +42,8 @@ function buildArgs(files, params = {}, job = {}, helpText = '') {
   }
   const args = [
     '-p',
-    '--output-format', 'json',
+    // modelUsage учитывает выбранную конфигурацию. Реальная модель приходит в assistant.message.model.
+    '--output-format', ...(supported.has('--verbose') && /\bstream-json\b/.test(helpText) ? ['stream-json', '--verbose'] : ['json']),
     ...(maxTurns && supported.has('--max-turns') ? ['--max-turns', String(maxTurns)] : []),
     ...(supported.has('--no-session-persistence') ? ['--no-session-persistence'] : []),
     '--tools', tools.join(','),

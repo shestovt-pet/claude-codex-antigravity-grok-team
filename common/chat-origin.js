@@ -229,6 +229,8 @@ let priming = null;
 let asyncTableFn = liveTableAsync; // подменяется только в тестах (setAsyncTableForTest); боевой процесс берёт настоящий снимок
 function setAsyncTableForTest(fn) { asyncTableFn = fn || liveTableAsync; }
 function primeAsync() {
+  // У поручения chatSession() всегда false. Не читать все карточки ради заведомо недоступных прав.
+  if (require('./access').jobSession()) return Promise.resolve();
   if (priming) return priming;
   if (process.env.MOST_PROBE_ONLY === '1' || override || testSources || honoursEnv() || built) return Promise.resolve();
   priming = asyncTableFn().then(table => {

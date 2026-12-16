@@ -167,10 +167,10 @@ test('Матрица: старый start → новый CLI, новый → но
     if(preKimi) {
       const state=path.join(r,'state'),store=require('../common/members-store').create(state),reg=store.read();
       assert(fs.readFileSync(store.log,'utf8').startsWith(historyBefore),'исторический журнал сохранён');
-      const events=store.history().filter(e=>e.action==='team-v56-kimi');assert.equal(events.length,1);
+      const events=store.history().filter(e=>e.action==='kimi-rights-628');assert.equal(events.length,1);
       assert(!events[0].before.members.some(m=>m.adapter==='kimi-cli'));
-      const kimi=reg.members.find(m=>m.adapter==='kimi-cli');assert.equal(kimi.state,'paused');assert.equal(kimi.pause.kind,'manual');
-      assert.equal(events[0].after.members.find(m=>m.adapter==='kimi-cli').pause.kind,'manual');
+      const kimi=reg.members.find(m=>m.adapter==='kimi-cli');assert.equal(kimi.state,'active');assert.equal(kimi.pause,null);
+      const published=events[0].after.members.find(m=>m.adapter==='kimi-cli');assert.equal(published.roles.writer,true);assert.equal(published.roles.sends,true);
       const op=read(path.join(state,'kimi-migration.json'));assert.equal(op.status,'complete');
       assert.deepEqual(op.steps.map(s=>[s.name,s.status]),[['stop','done'],['migrate','done']]);
       assert(!fs.existsSync(path.join(state,'restart-hold.json')));

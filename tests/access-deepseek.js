@@ -22,7 +22,7 @@ function withClient(c, fn) {
 // team-v58: полный набор дирижёра для чата участника. team — все девять инструментов; серверы участников —
 // status/send/result/cancel (+ antigravity_apply).
 const FULL = {
-  team: ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario'],
+  team: ['team_status', 'team_rules', 'team_members', 'team_change', 'team_word', 'team_work', 'team_inbox', 'team_ask', 'team_ask_result', 'team_scenario', 'team_send', 'team_result', 'team_cancel'],
   codex: ['codex_status', 'codex_send', 'codex_result', 'codex_cancel'],
   antigravity: ['antigravity_status', 'antigravity_send', 'antigravity_result', 'antigravity_apply', 'antigravity_cancel'],
 };

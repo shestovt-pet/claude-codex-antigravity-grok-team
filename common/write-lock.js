@@ -96,12 +96,19 @@ function acquire(folder, info = {}) {
   return withMutex(() => {
     // Смерть сервера не подтверждает остановку дерева исполнителя: замок остаётся до решения.
     let hit;
-    try { hit = readEntries().map(e => e.entry).find(e => conflict(e.folder, real)); }
+    try { hit = readEntries().find(e => conflict(e.entry.folder, real)); }
     catch (e) { return { ok: false, busy: true, needsDecision: true, error: e.message }; }
-    if (hit) return { ok: false, busy: true, owner: hit, needsDecision: hit.needsDecision === true || alive(hit.pid) !== true };
+    const routeId = info.routeId || require('./reroute').dispatch()?.id;
+    const transfer = routeId && hit?.entry.handoffRoute === routeId && hit.entry.folder === real;
+    if (hit && !transfer) return { ok: false, busy: true, owner: hit.entry,
+      needsDecision: hit.entry.needsDecision === true || alive(hit.entry.pid) !== true };
     const file = entryFile(real);
     const entry = { folder: real, ...info, instance: crypto.randomUUID(), pid: process.pid, since: new Date().toISOString() };
-    try { fs.writeFileSync(file, JSON.stringify(entry), { flag: 'wx' }); }
+    if (transfer) entry.handoffBackup = hit.entry;
+    try {
+      if (transfer) require('./job-cancel').writeCard(file, entry);
+      else fs.writeFileSync(file, JSON.stringify(entry), { flag: 'wx' });
+    }
     catch (e) {
       if (e.code === 'EEXIST') return { ok: false, busy: true, owner: { folder: real } };
       throw e;
@@ -112,7 +119,10 @@ function acquire(folder, info = {}) {
         let jobs;
         try { jobs = require('./job-chain').cards().filter(j => j.id === entry.jobId); }
         catch { return { released: false, needsDecision: true }; }
-        if (jobs.some(j => j.treeWarning || j.stopUnconfirmed || j.status === 'stop_unconfirmed')) {
+        if (jobs.some(j => j.treeWarning || j.stopUnconfirmed || j.status === 'stop_unconfirmed' ||
+          j.routeId && !j.closedByWord && !['done', 'cancelled', 'rerouted'].includes(j.status) &&
+          (j.routeStopping || j.routeFailure || ['quota', 'balance', 'no_money'].includes(j.errorKind) ||
+            j.retryKind === 'quota' && j.status === 'failed'))) {
           try { const held = JSON.parse(fs.readFileSync(file, 'utf8')); if (held.instance === entry.instance) fs.writeFileSync(file, JSON.stringify({ ...held, needsDecision: true })); } catch {}
           return { released: false, needsDecision: true };
         }
@@ -168,7 +178,9 @@ function releaseOrphan(match, state, opts = {}) {
     const hit = orphanEntry(match, state);
     if (!hit) return { released: false, absent: true };
     if (opts.verify && !opts.verify(hit.entry)) return { released: false, changed: true };
-    fs.unlinkSync(hit.file);
+    if (opts.restoreHandoff && hit.entry.handoffBackup)
+      require('./job-cancel').writeCard(hit.file, hit.entry.handoffBackup);
+    else fs.unlinkSync(hit.file);
     return { released: true, entry: hit.entry };
   }, state);
 }
@@ -178,8 +190,22 @@ function releaseOrphan(match, state, opts = {}) {
 function releaseConfirmed(job) {
   if (!job.id || !(job.stopConfirmed || job.closedByWord)) throw Error('Нет подтверждения остановки поручения.');
   return withMutex(() => {
-    for (const { file, entry } of readEntries()) if (entry.jobId === job.id) fs.unlinkSync(file);
+    for (const { file, entry } of readEntries()) if (entry.jobId === job.id && !entry.handoffRoute) fs.unlinkSync(file);
   });
 }
 
-module.exports = { acquire, reconcile, releaseConfirmed, conflict, entryFile, dir, entries, releaseOrphan };
+function reserveHandoff(job, routeId) {
+  return withMutex(() => {
+    for (const { file, entry } of readEntries()) if (entry.jobId === job.id) {
+      const { handoffBackup, ...current } = entry;
+      require('./job-cancel').writeCard(file, { ...current, handoffRoute: routeId, instance: crypto.randomUUID(), pid: process.pid });
+    }
+  });
+}
+function releaseHandoff(routeId) {
+  return withMutex(() => {
+    for (const { file, entry } of readEntries()) if (entry.handoffRoute === routeId) fs.unlinkSync(file);
+  });
+}
+
+module.exports = { acquire, reconcile, releaseConfirmed, conflict, entryFile, dir, entries, releaseOrphan, reserveHandoff, releaseHandoff };

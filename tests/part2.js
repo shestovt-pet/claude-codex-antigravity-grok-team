@@ -304,10 +304,10 @@ test('MCP: девять инструментов (кандидат А: team_memb
   try {
     await cl.connect(tr);
     const list = await cl.listTools();
-    assert.equal(list.tools.length, 10); // team-v63: + team_scenario
+    assert.equal(list.tools.length, 13);
     assert(list.tools.some(t => t.name === 'team_members'));
     assert(list.tools.some(t => t.name === 'team_word'));
-    for (const name of ['team_ask', 'team_ask_result', 'team_inbox']) assert(list.tools.some(t => t.name === name), name);
+    for (const name of ['team_ask', 'team_ask_result', 'team_inbox', 'team_send', 'team_result', 'team_cancel']) assert(list.tools.some(t => t.name === name), name);
     for (const t of list.tools)
       assert(
         !/most_|poruch|itog|perenesti|papka|rezhim|fayl|stroki|opora|zamechaniya|pravka|tekst|kuda|polno|zhdat|chernovik/.test(
@@ -818,7 +818,8 @@ function cli(args, cwd, env = {}) {
       const release=args[args.indexOf('--release')+1];script=path.join(release,'tools/deploy.js');
       if(fs.existsSync(path.join(release,'probe-ok.json'))) root=read(path.join(release,'probe-ok.json')).root;
       if(!fs.existsSync(script))script=path.join(ROOT,'tools/deploy.js');
-    } else if(args.includes('--rollback')) {
+    } else if (args.includes('--rollback') && !args.includes('--release-only')) {
+      // Макет установленного выпуска нужен только допустимому откату. Противоречивые флаги сразу проверяет CLI.
       if(!rollbackReleases.has(root))rollbackReleases.set(root,require('./fixtures/team-v43/fixture').release(root,'f'.repeat(40)));
       script=path.join(rollbackReleases.get(root),'tools/deploy.js');
     }
@@ -899,6 +900,8 @@ test('Bootstrap CLI: настоящий архив, готовые зависи�
 test('Bootstrap CLI: config-only отклоняет непроверенный релиз, отсутствующие параметры и конфликты', async () => {
   const release = path.join(RUN, 'untested-release'); fs.mkdirSync(release);
   const file = configs('untested')[0], before = fs.readFileSync(file, 'utf8');
+  const registry = require('../common/members-store').create(path.join(RUN, 'state'));
+  const beforeRegistry = registry.history();
   assert.throws(() => cli(['--config-only', '--release', release, '--config', file], path.dirname(file)), /CLI готового релиза/);
   for (const args of [
     ['--config-only', '--release', release, '--config', file],
@@ -911,6 +914,7 @@ test('Bootstrap CLI: config-only отклоняет непроверенный �
   assert.equal(fs.readFileSync(file, 'utf8'), before);
   assert(!fs.existsSync(file + '.prev'));
   assert(!fs.existsSync(path.join(path.dirname(file), '.deploy-state')));
+  assert.deepEqual(registry.history(), beforeRegistry);
 });
 
 test('Bootstrap: провал пробного запуска не публикует релиз и метку', async () => {

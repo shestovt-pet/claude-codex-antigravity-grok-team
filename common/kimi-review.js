@@ -15,15 +15,15 @@ function eligibility(who = 'kimi', { requireProbe = true } = {}) {
   return { launchRegistryRev: members.rev(), launchEligibility: { id: m.id, family: m.family, adapter: m.adapter, external: m.external, state: m.state, paused: false, roles: { ...m.roles } }, cli, compatibility: probe };
 }
 // team-v56 А1: допуск к ОБЫЧНОМУ ИСПОЛНЕНИЮ, отдельно от голоса. voter не является условием исполнения. Проверяет
-// активность/паузу, receives, адаптер/family, CLI и совместимость; при write=true требует роль писателя; sends — только
-// при включённом А3 (в А1 всегда выключено). Отказ запрещает запуск; снимок хранится отдельно от допуска голоса.
+// активность/паузу, receives, адаптер/family, CLI и совместимость. Запись и исходящие требуют соответствующей роли в реестре.
+// Отказ запрещает запуск; снимок хранится отдельно от допуска голоса.
 function executionEligibility(job = {}, who = 'kimi', { requireProbe = false } = {}) {
   const members = require('./members'); members.assertAvailable(who);
   const m = members.get(who);
   needExec(m?.adapter === 'kimi-cli' && m.family === 'moonshot' && m.external && m.roles.receives, 'нет активного места исполнителя Kimi');
   needExec(!members.recipientPaused(who, job.fallbackWord), 'исполнитель Kimi на паузе');
   if (job.write === true || job.fullAccess === true) needExec(m.roles.writer, 'запись/полный доступ запрошены, но роль писателя не включена');
-  if (job.sends === true) needExec(m.roles.sends, 'исходящие (А3) не включены для этого участника');
+  if (job.sends === true) needExec(m.roles.sends, 'исходящие не включены для этого участника');
   const cli = launch.identity(), probe = launch.compatibility(cli.path);
   if (requireProbe) needExec(probe, 'нет проверки совместимости текущего CLI');
   return { launchRegistryRev: members.rev(), launchExecutionEligibility: { id: m.id, family: m.family, adapter: m.adapter, external: m.external, state: m.state, paused: false, write: !!job.write, fullAccess: !!job.fullAccess, sends: !!job.sends, roles: { ...m.roles } }, cli, compatibility: probe };

@@ -1,5 +1,5 @@
 'use strict';
-// team-v59 (часть 3 п.3в): простой вопрос участнику (роль «совет»/«текст» без записи, «проверка» переданного text) не должен
+// team-v59 (часть 3 п.3в): простой вопрос участнику (роль «совет»/«текст» без записи, «проверка» переданного материала) не должен
 // требовать папку. Если папка не передана — мост сам берёт служебную пустую папку state\scratch\<id> и подставляет её.
 // Запись (write=true) по-прежнему требует явную папку (там действуют замки записи и проверки write-folder). Пустая
 // существующая папка отказом не была и не становится. Файл-заглушку от вызывающего не требуем.
@@ -11,12 +11,18 @@ function scratchAllowed(a) {
   if (a.anyRole) return true;
   // team-v60: вызов без role (и без записи) считается «совет» — простой вопрос участнику берёт служебную папку.
   const role = a.role || 'совет';
-  return ['совет', 'текст'].includes(role) || (role === 'проверка' && typeof a.text === 'string' && a.text.length > 0);
+  if (role !== 'проверка') return ['совет', 'текст'].includes(role);
+  if (typeof a.text === 'string' && a.text.length > 0) return true;
+  // Для голоса по этапу сохраняем прежнее требование к папке при передаче только файлов.
+  return !(a.work && a.stage) && Array.isArray(a.files) && a.files.length > 0;
 }
 // Возвращает папку: исходную (если задана непустой строкой) либо служебную пустую (создаётся). Мутирует a.folder.
 function ensure(a) {
   // team-v60: отсутствующая роль при write !== true закрепляется как «совет» и дальше по пути идёт советом.
-  if (a.write !== true && !a.role) a.role = 'совет';
+  if (a.write !== true && !a.role) {
+    a.role = 'совет';
+    a.implicitAdvice = true;
+  }
   if (typeof a.folder === 'string' && a.folder.trim()) return a.folder;
   if (!scratchAllowed(a)) return a.folder; // пусть прежняя проверка «нужна папка» отработает как есть
   const dir = path.join(require('./paths').stateDir, 'scratch', require('crypto').randomUUID());

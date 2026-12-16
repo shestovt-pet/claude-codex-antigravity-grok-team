@@ -85,8 +85,13 @@ async function dispatch(stateDir, S, key, deps) {
   // прежнюю карточку: готово — возьмём результат; идёт и живо — дождёмся; осиротело (владелец мёртв) — poll вернёт провал и
   // шаг повторит ТОМУ ЖЕ участнику новой попыткой (pollRound). Нового request_id на подъёме НЕ выбираем, иначе возникло бы
   // второе поручение.
-  const resuming = j.resume && j.member && j.requestId;
-  const member = resuming ? j.member : pickMember(j.membersLeft, deps);
+  const resuming = j.resume && j.requestId && (j.member || deps.runner.managedRoutes);
+  if (resuming && deps.runner.managedRoutes && j.jobId) {
+    j.resume = false;
+    j.status = 'running';
+    return;
+  }
+  const member = resuming ? j.member : deps.runner.managedRoutes ? j.membersLeft[0] : pickMember(j.membersLeft, deps);
   j.member = member; j.resume = false;
   const sess = cmd.session ? S.sessions[cmd.session] : null;
   // Продолжение сеанса — только тем же участником, без fresh и без вынужденного рестарта (обход участника).
@@ -114,7 +119,7 @@ async function dispatch(stateDir, S, key, deps) {
     try { const d = loadState(stateDir, S.id); if (d && d.status !== 'running') return false; } catch {}
     return true;
   };
-  const r = await deps.runner.start({ scenarioId: S.id, key, member, role: cmd.role, level: cmd.level, task: cmd.task,
+  const r = await deps.runner.start({ scenarioId: S.id, key, member, role: cmd.role, level: cmd.level, task: cmd.task, reroute: cmd.reroute,
     files: files.length ? files : undefined, continueId, timeout_sec: cmd.timeout_sec, requestId, resuming, notStopped,
     // quota-622: после resume сценария, вставшего «нет денег», — одна попытка в обход отметки (слово пользователя).
     ...(j.forceOnce ? { force: true } : {}) });
@@ -132,6 +137,7 @@ async function pollRound(S, deps) {
     if (!p || !p.terminal) continue;
     const usage = { seconds: p.seconds, chars_in: p.chars_in, chars_out: p.chars_out, tokens: p.tokens };
     if (p.status === 'done') {
+      j.member = p.member || j.member;
       j.status = 'collected'; j.resuming = false;
       j.memberJobId = p.memberJobId || j.jobId;
       j.result = { key, member: j.member, status: 'done', text: p.text, resultFile: p.resultFile, memberJobId: j.memberJobId, ...clean(usage) };
@@ -141,6 +147,15 @@ async function pollRound(S, deps) {
       // team-v63 (п.24): неудачная попытка (квота/отказ/сбой) потратила секунды/знаки/токены — учитываем их в итоге отдельно
       // от принятого ответа, чтобы объём сценария был честным.
       addFailedUsage(S, j.member, p);
+      if (deps.runner.managedRoutes) {
+        if (j.resuming && p.status === 'cancelled') {
+          j.status = 'pending'; j.resume = false; j.resuming = false; j.forcedFresh = true;
+          j.jobId = null; j.attempts = (j.attempts || 0) + 1;
+          continue;
+        }
+        j.status = 'collected'; j.result = { key, member: p.member || j.member, status: p.status, error: p.error, ...clean(usage) };
+        continue;
+      }
       // team-v63 (п.10/п.5): карточка упавшей попытки (особенно waiting_quota) может позже исполниться сама — отменяем её при
       // передаче другому участнику. Отмена ПОДТВЕРЖДАЕТСЯ (раннер опрашивает карточку); не подтверждена за срок — продолжаем,
       // но пишем предупреждение о возможном двойном расходе (п.5).
@@ -207,7 +222,7 @@ async function tick(stateDir, id, deps) {
       // team-v63 (п.11): ключи send в одном шаге должны быть уникальны — иначе одно поручение затёрло бы другое в S.jobs.
       if (Object.prototype.hasOwnProperty.call(S.jobs, cmd.key)) { S.status = 'failed'; S.error = 'крючок: повторный ключ send «' + cmd.key + '» в одном шаге'; return commit(stateDir, S); }
       const members = Array.isArray(cmd.members) && cmd.members.length ? cmd.members : [cmd.member].filter(Boolean);
-      if (!members.length) { S.status = 'failed'; S.error = 'крючок: у send нужен member или members'; return commit(stateDir, S); }
+      if (!members.length && (!deps.runner.managedRoutes || cmd.reroute === false)) { S.status = 'failed'; S.error = 'крючок: у send без переброски нужен member или members'; return commit(stateDir, S); }
       S.jobs[cmd.key] = { cmd, membersLeft: [...members], member: null, jobId: null, status: 'pending' };
     }
     S.lastResults = [];
@@ -285,7 +300,7 @@ function spawnHook(S, payload, { timeoutMs = 300000, onChild } = {}) {
 
 // ───────────────────────── Управление сценариями ─────────────────────────
 // Создать сценарий: читает JSON-файл, определяет крючок (из JSON или аргументов), заводит состояние на диске.
-function create(stateDir, { scenarioFile, hook, parallel, by }) {
+function create(stateDir, { scenarioFile, hook, parallel, by, principal }) {
   if (!scenarioFile || !path.isAbsolute(scenarioFile) || !fs.existsSync(scenarioFile)) throw Error('Нужен абсолютный путь существующего файла сценария.');
   const scenario = readJson(scenarioFile);
   const folder = path.dirname(scenarioFile);
@@ -304,7 +319,7 @@ function create(stateDir, { scenarioFile, hook, parallel, by }) {
     if (prev && prev.status !== 'done') throw Error('Сценарий ' + id + ' уже существует (статус ' + prev.status + '); задайте другой id или остановите/дождитесь прежнего (resume для продолжения).');
   } catch (e) { if (/уже существует/.test(e.message)) throw e; }
   const S = {
-    id, status: 'running', phase: 'await_hook', step: 0, by: by || null,
+    id, status: 'running', phase: 'await_hook', step: 0, by: by || null, principal,
     scenarioFile, folder, scenario, hook: { interp: h.interp, script: h.script },
     parallel: Number.isFinite(par) ? par : null,
     hookState: scenario.state ?? null, note: null,

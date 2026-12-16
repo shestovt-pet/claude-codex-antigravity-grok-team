@@ -9,6 +9,12 @@ Object.assign(process.env, { MOST_REPO_ROOT: RUN, MOST_STATE_DIR: path.join(RUN,
   MOST_CODEX_CONFIG: path.join(RUN, 'missing.toml'), MOST_AGY_MCP_CONFIG: path.join(RUN, 'missing.json'), MOST_AGY_CONFIG: path.join(RUN, 'missing-permissions.json'), CODEX_PATH: path.join(__dirname, 'fake-codex.js') });
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const registry = require('../common/members').store();
+registry.update(registry.read().rev, roster => {
+  const deepseek = roster.members.find(m => m.id === 'deepseek');
+  Object.assign(deepseek.roles, { receives: true, voter: true });
+}, { action: 'test', who: 'test', reason: 'Проба маршрута DeepSeek' }, { phase: 'B' });
+write(path.join(RUN, 'state', 'dsh-probe.json'), JSON.stringify({ version: '1.2.3', writeDenied: true }));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const tests = [], test = (name, fn) => tests.push({ name, fn });
 const text = r => (r.content || []).map(c => c.text || '').join('\n');
@@ -22,7 +28,8 @@ function inOrder(prompt, parts, label) {
 
 async function server(name, env = {}) {
   const { Client } = require('@modelcontextprotocol/sdk/client/index.js'), { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
-  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(ROOT, 'servers', name, 'index.js')], env: { ...process.env, NODE_ENV: 'test', ...env }, stderr: 'pipe' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(ROOT, 'servers', name, 'index.js')],
+    env: { ...process.env, NODE_ENV: 'test', ...(name === 'deepseek' ? { MOST_DSH_VERSION: '1.2.3' } : {}), ...env }, stderr: 'pipe' });
   const client = new Client({ name: 'c622', version: '1' }); await client.connect(transport);
   await serverReady(path.join(RUN, 'state'), transport.pid);
   return { client, close: async () => { await client.close(); await transport.close(); } };
@@ -62,12 +69,14 @@ test('М1: Codex — настоящий codex_send: материал и влож
     const s = await server('codex', { FAKE_CODEX_LOG: lf, ...(limit ? { MOST_INLINE_MATERIAL_CHARS: limit } : {}) });
     try {
       const before = log(lf).length;
-      const r = await s.client.callTool({ name: 'codex_send', arguments: { folder: material, role: 'совет', task: 'ЗАДАЧА-КОДЕКС', text: 'МАТЕРИАЛ-КОДЕКС', files: [path.join(material, 'вложение.txt')] } });
+      const r = await s.client.callTool({ name: 'codex_send', arguments: { folder: material, role: 'совет', level: 'fast', ...(inline ? { model: 'gpt-custom' } : { effort: 'xhigh' }), task: 'ЗАДАЧА-КОДЕКС', text: 'МАТЕРИАЛ-КОДЕКС', files: [path.join(material, 'вложение.txt')] } });
       assert(!r.isError, text(r));
       const id = /Номер поручения: (\S+)/.exec(text(r))?.[1]; assert(id, text(r));
       for (let i = 0; i < 20 && log(lf).length === before; i++) await s.client.callTool({ name: 'codex_result', arguments: { id, wait_sec: 2 } });
       assert.equal(log(lf).length, before + 1, text(r));
-      const p = log(lf)[before].prompt;
+      const { prompt: p, args } = log(lf)[before];
+      assert.equal(args[args.indexOf('-m') + 1], inline ? 'gpt-custom' : 'gpt-6.3-astra');
+      assert(args.includes('model_reasoning_effort="' + (inline ? 'medium' : 'xhigh') + '"'));
       if (inline) inOrder(p, ['Это отдельное поручение', 'Материал:\nМАТЕРИАЛ-КОДЕКС', 'ВЛОЖЕНИЕ-ОДИН', 'Поручение:\nЗАДАЧА-КОДЕКС'], 'codex');
       else { inOrder(p, ['Это отдельное поручение', 'Материал в файле: ', 'ВЛОЖЕНИЕ-ОДИН', 'ЗАДАЧА-КОДЕКС'], 'codex путь'); assert(!p.includes('МАТЕРИАЛ-КОДЕКС')); }
       assert(p.trimEnd().endsWith('ЗАДАЧА-КОДЕКС'));
@@ -110,7 +119,7 @@ test('М3: usage — поля DeepSeek API, dsh, Anthropic и agy; сумма ш
 function internals(who, names) {
   const Module = require('module'), file = path.resolve(__dirname, '../servers', who, 'index.js'), m = new Module(file, module);
   m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
-  const src = fs.readFileSync(file, 'utf8'), end = src.lastIndexOf('\n(async () => {');
+  const src = fs.readFileSync(file, 'utf8'), end = Math.max(src.lastIndexOf('\n(async () => {'), src.lastIndexOf('\nasync function start() {'));
   assert(end > 0); m._compile(src.slice(0, end) + '\nmodule.exports = { ' + names + ' };', file);
   return m.exports;
 }
@@ -118,9 +127,9 @@ test('М1/М4: Claude — порядок частей и --model из карто
   const cp = require('child_process'), realSpawn = cp.spawn, realExec = cp.execFileSync, lf = path.join(RUN, 'claude.log');
   const old = { CLAUDE_PATH: process.env.CLAUDE_PATH, FAKE_PROMPT_LOG: process.env.FAKE_PROMPT_LOG };
   Object.assign(process.env, { CLAUDE_PATH: process.execPath, FAKE_PROMPT_LOG: lf });
-  cp.execFileSync = (bin, a, ...rest) => Array.isArray(a) && a[0] === '--help' ? require('../common/claude-args').REQUIRED_FLAGS.join(' ') : realExec(bin, a, ...rest);
+  cp.execFileSync = (bin, a, ...rest) => Array.isArray(a) && a[0] === '--help' ? require('../common/claude-args').REQUIRED_FLAGS.join(' ') + ' --verbose stream-json' : realExec(bin, a, ...rest);
   let captured = [];
-  cp.spawn = (bin, a, opts) => { captured.push(a); return realSpawn(process.execPath, [path.join(__dirname, 'fake-claude.js')], opts); };
+  cp.spawn = (bin, a, opts) => { captured.push(a); return realSpawn(process.execPath, [path.join(__dirname, 'fake-claude.js'), ...a], opts); };
   try {
     const api = internals('claude', 'execute, save, load, active');
     const tf = path.join(RUN, 'claude-input.txt'); write(tf, 'МАТЕРИАЛ-CL');
@@ -131,6 +140,9 @@ test('М1/М4: Claude — порядок частей и --model из карто
       for (let i = 0; i < 100 && api.active.has(id); i++) await sleep(50);
       assert.equal(api.load(id).status, 'done', JSON.stringify(api.load(id)));
       const args = captured.at(-1);
+      assert(args.includes('stream-json') && args.includes('--verbose'));
+      assert.equal(api.load(id).reportedModel,'claude-sonnet-4-6');
+      assert.equal(api.load(id).modelConfirmed,false);
       if (model) assert.deepEqual(args.slice(args.indexOf('--model'), args.indexOf('--model') + 2), ['--model', 'sonnet']);
       else assert(!args.includes('--model'), 'модель аккаунта — без флага');
       inOrder(log(lf).at(-1).prompt, ['Это отдельное поручение', 'Материал:\nМАТЕРИАЛ-CL', 'Поручение:\nЗАДАЧА-CL'], 'claude');
@@ -146,6 +158,35 @@ test('М1/М4: Claude — порядок частей и --model из карто
 });
 
 // ---------- Antigravity (М1, М2) ----------
+test('629: проверка вложенного дифа — уровень доходит до --model, включая запасной hydrogen-high', async () => {
+  const { unavailableReason } = internals('antigravity', 'unavailableReason');
+  assert.match(unavailableReason({ argonRequired:true }), /модель текста/);
+  const reason = unavailableReason({ levelRequired:true, requestedModel:'gemini-4-neon-high', modelFallback:'gemini-4-hydrogen-high' });
+  assert.match(reason,/уровня.*neon-high.*hydrogen-high/);
+  assert.doesNotMatch(reason,/текста/);
+  const file = path.join(material, '629.diff');
+  write(file, '--- a/file.js\n+++ b/file.js\n@@ -1 +1 @@\n-a\n+b');
+  for (const fallback of [false, true]) {
+    const lf = path.join(RUN, 'agy-629-' + fallback + '.log');
+    const models = ['neon-low', 'hydrogen-low', 'hydrogen-high', ...(fallback ? [] : ['neon-high'])];
+    const s = await server('antigravity', { AGY_PATH: path.join(__dirname, 'fake-agy-stream.js'), FAKE_STREAM_LOG: lf,
+      FAKE_AGY_MODELS: models.map(m => 'gemini-4-' + m + '  Gemini ' + m).join('\n') });
+    try {
+      for (const [level, model] of fallback ? [['strong','hydrogen-high']] : [['strong','neon-high'],['normal','neon-low'],['fast','hydrogen-low']]) {
+        const r = await s.client.callTool({ name:'antigravity_send', arguments: { folder:material, task:'Оцени изменения', role:'проверка', mode:'text', files:[file], level, reroute:false } });
+        const id = /Задание (\S+) запущено/.exec(text(r))?.[1];
+        assert(id, text(r));
+        await s.client.callTool({name:'antigravity_result',arguments:{id,wait_sec:30}});
+        const card = read(path.join(RUN,'state/jobs',id,'card.json'));
+        assert.equal(card.status,'done',card.error);
+        assert.equal(card.modelId,'gemini-4-' + model);
+        const args = log(lf).at(-1).args;
+        assert.equal(args[args.indexOf('--model')+1],card.modelId);
+        assert(text(r).includes(card.modelId));
+      }
+    } finally { await s.close(); }
+  }
+});
 test('М1: Antigravity — постоянные правила → материал и вложения → поручение → реестр и метки; метки работают в конце', async () => {
   const lf = path.join(RUN, 'agy-order.log');
   const s = await server('antigravity', { AGY_PATH: path.join(__dirname, 'fake-agy-stream.js'), FAKE_STREAM_LOG: lf });
@@ -291,25 +332,21 @@ test('Б5/У1/У4/Б3: Antigravity — продолжение failed-карто�
     assert(!afterCrash.id && /уже продолжено \(orphan-/.test(text(afterCrash.r)), text(afterCrash.r));
     assert.equal(cardOf(second.id).continuedBy, undefined, 'на исходной отметки нет — она ставится только после сохранения новой карточки');
     fs.rmSync(path.join(RUN, 'state/jobs', orphan), { recursive: true, force: true });
-    // Б3: продолжение упирается в квоту; при повторе модель запуска сменилась (отложенный выбор модели) — запуск с
-    // --conversation на другой модели запрещён: понятная ошибка, отметка с исходной снимается.
-    const third = await send({ task: 'ход три QUOTA_ONCE', continue_id: second.id }); assert(third.id, text(third.r));
-    const q = await done(third.id, c => c.status === 'waiting_quota' || c.status === 'failed' || c.status === 'done');
-    assert.equal(q.status, 'waiting_quota', JSON.stringify(q));
-    assert.equal(cardOf(second.id).continuedBy, third.id);
-    patch(third.id, c => { c.modelSelectionPending = true; c.requestedModel = 'other-model'; c.modelByBridge = false; c.nextAttemptAt = new Date(0).toISOString(); });
-    const c3 = await done(third.id, c => !['running', 'queued', 'waiting_quota'].includes(c.status));
-    assert.equal(c3.status, 'failed', JSON.stringify(c3));
-    assert.match(c3.error, /не меняет модель: разговор шёл на test-model, запуск — на other-model/);
-    assert.equal(log(lf).filter(x => x.event.message.content.includes('ход три QUOTA_ONCE')).length, 1, 'второй запуск agy не состоялся');
-    assert.equal(cardOf(second.id).continuedBy, undefined, 'отметка «продолжено» снята');
-    // Причина видна и в antigravity_result.
-    const res = await s.client.callTool({ name: 'antigravity_result', arguments: { id: third.id } });
-    assert.match(text(res), /не меняет модель/);
+    // Д13: при исчерпании квоты в продолжении — один запуск, без ожидающих проб.
+    const third = await send({ task: 'ход три QUOTA_ONCE', continue_id: second.id, reroute: false });
+    const id = third.id || cardOf(second.id).continuedBy;
+    assert(id, text(third.r));
+    const q = await done(id, c => c.status === 'failed');
+    assert.equal(q.status, 'failed');
+    assert.equal(q.routeFailure.kind, 'quota');
+    assert.equal(log(lf).filter(x => x.event.message.content.includes('ход три QUOTA_ONCE')).length, 1);
+    const res = await s.client.callTool({ name: 'antigravity_result', arguments: { id } });
+    assert.match(text(res), /лимит исчерпан/);
+
   } finally { await s.close(); }
 });
 
-test('Б2/У2: DeepSeek — поле change даёт changeReview и review_high (v4-pro); usage шага в полях API разбирается', async () => {
+test('Б2/У2: DeepSeek — поле change даёт changeReview и review_high (Flash); usage шага в полях API разбирается', async () => {
   const lf = path.join(RUN, 'dsh-b2.log');
   const changeReview = { name: 'ds-vote', base: 'a'.repeat(40), candidate: 'b'.repeat(40) };
   const changeFile = path.join(RUN, 'state', 'changes', changeReview.name + '.json');
@@ -321,10 +358,10 @@ test('Б2/У2: DeepSeek — поле change даёт changeReview и review_high
     assert(!r.isError, text(r));
     const card = await finish(r);
     assert.equal(card.status, 'done', JSON.stringify(card)); assert.deepEqual(card.changeReview, changeReview);
-    assert.equal(card.model, 'deepseek-v4-pro', 'голос по изменению — review_high'); assert.match(card.modelChoiceLine, /review_high/);
+    assert.equal(card.model, 'deepseek-flash', 'голос по изменению — review_high'); assert.match(card.modelChoiceLine, /review_high/);
     assert.deepEqual(card.tokens, { tokens_in: 1000, tokens_out: 7, tokens_cached: 900 }, 'У2: prompt_cache_hit/miss_tokens в step_end');
     const plain = await finish(await s.client.callTool({ name: 'deepseek_send', arguments: { folder: material, role: 'проверка', task: 'Дай оценку этому изменению' } }));
-    assert.equal(plain.changeReview, undefined); assert.notEqual(plain.model, 'deepseek-v4-pro');
+    assert.equal(plain.changeReview, undefined); assert.equal(plain.model, 'deepseek-flash'); assert.match(plain.modelChoiceLine, /класс: review\)$/);
     for (const [extra, re] of [[{ change: 'missing' }, /не найдено/], [{ role: 'совет' }, /допустим для нового поручения DeepSeek/]]) {
       const bad = await s.client.callTool({ name: 'deepseek_send', arguments: { folder: material, role: 'проверка', task: 'x', change: changeReview.name, ...extra } });
       assert(bad.isError, JSON.stringify(extra)); assert.match(text(bad), re);

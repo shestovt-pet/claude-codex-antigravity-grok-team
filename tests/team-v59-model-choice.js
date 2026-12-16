@@ -9,13 +9,41 @@ const mc = require('../common/model-choice');
 const tests = [];
 const T = (n, f) => tests.push([n, f]);
 
+T('630: замена защищена как высокий этап, автоматически выбранный уровень не приписан автору', () => {
+  for (const risk of [{ replaces: { who: 'kimi' } }, { replacementEvidence: { at: 'now' } }]) {
+    const c = mc.choose('codex', { role: 'проверка', task: 'Оцени', level: 'fast', ...risk });
+    assert.equal(c.ignoredLevel, 'fast');
+    assert.equal(c.class, 'review_high');
+  }
+  for (const participant of ['codex', 'kimi']) {
+    const choice = mc.choose(participant, { task: 'Оцени', role: 'совет', model: 'specific' });
+    const text = mc.line(participant, choice, true, choice.model, choice.effort);
+    assert.match(text, /модель названа в поручении, уровень подобран автоматически/);
+    assert.doesNotMatch(text, /названо в поручении/);
+  }
+});
+
+T('630: источник модели по одному полю, литературному уровню и продолжению', () => {
+  const only = mc.choose('kimi', { effort: 'high', role: 'совет' });
+  assert.match(mc.line('kimi', only), /уровень назван в поручении, модель подобрана автоматически/);
+  const resumed = mc.line('kimi', only, true, 'prior-model', 'high', 'id1');
+  assert.match(resumed, /prior-model high .*продолжение сеанса id1 .*уровень назван в поручении, модель сеанса/);
+  assert.doesNotMatch(resumed, /подобрана автоматически/);
+  const ownModel = mc.choose('kimi', { model: 'specific', role: 'совет' });
+  assert.match(mc.line('kimi', ownModel, true, 'specific', 'max', 'id2'), /модель названа в поручении, уровень исходного сеанса/);
+  const text = mc.choose('antigravity', { role: 'текст', task: 'Рассказ', effort: 'high' });
+  assert.match(mc.line('antigravity', text), /gemini-4-neon-high .*уровень назван в поручении, модель выведена из уровня/);
+  const model = mc.choose('antigravity', { role: 'текст', model: 'gemini-4-neon-high' });
+  assert.match(mc.line('antigravity', model), /модель названа в поручении$/);
+});
+
 // (1) Простой короткий вопрос без материала и записи → самая дешёвая/быстрая конфигурация участника.
 T('простой вопрос каждому участнику → дешёвая конфигурация', () => {
   const q = { task: 'сколько будет 2+2' };
   assert.deepEqual(pick(mc.choose('antigravity', { ...q, rezhim: 'tekst' })), { class: 'simple', model: 'gemini-4-hydrogen-low', effort: null });
-  assert.deepEqual(pick(mc.choose('codex', q)), { class: 'simple', model: 'gpt-6.2-sol', effort: 'low' });
+  assert.deepEqual(pick(mc.choose('codex', q)), { class: 'simple', model: 'gpt-6.3-astra', effort: 'low' });
   assert.deepEqual(pick(mc.choose('deepseek', { ...q, role: 'совет' })), { class: 'simple', model: 'deepseek-flash', effort: null });
-  assert.deepEqual(pick(mc.choose('kimi', { ...q, role: 'совет' })), { class: 'simple', model: 'kimi-code/k3.1-pro', effort: 'low' });
+  assert.deepEqual(pick(mc.choose('kimi', { ...q, role: 'совет' })), { class: 'advice', model: 'kimi-code/k3.1-pro', effort: 'high' });
 });
 
 // (2) Проверка/голос → по таблице (обычный этап). Высокий этап НЕ-кода поднимает Antigravity до hydrogen-high.
@@ -25,25 +53,25 @@ T('простой вопрос каждому участнику → дешёв�
 T('проверка/голос не-кода → по таблице; высокий этап не-кода поднимает Antigravity', () => {
   assert.equal(mc.choose('antigravity', { poruchenie: 'дай замечания по тексту рассказа', rezhim: 'zamechaniya' }).model, 'gemini-4-hydrogen-low');
   assert.equal(mc.choose('antigravity', { poruchenie: 'ревью кандидата замысла', rezhim: 'zamechaniya', fayl: 'замысел.md', level: 'высокий' }).model, 'gemini-4-hydrogen-high');
-  assert.deepEqual(pick(mc.choose('codex', { task: 'оцени ответ помощника', role: 'проверка' })), { class: 'review', model: 'gpt-6.2-sol', effort: 'high' });
+  assert.deepEqual(pick(mc.choose('codex', { task: 'оцени ответ помощника', role: 'проверка' })), { class: 'review', model: 'gpt-6.3-astra', effort: 'high' });
   assert.equal(mc.choose('deepseek', { task: 'голос', role: 'проверка' }).model, 'deepseek-flash');
 });
 
 T('Codex — чтение, запись кода, запуск программ, ревью кода и голос по изменению связки', () => {
   const review = { task: 'проверь патч', role: 'проверка' };
   const cases = [
-    [{ task: 'прочитай', files: ['report.md'] }, 'read', 'gpt-6.2-sol', 'high'],
-    [{ task: 'запусти тесты', write: true, full_access: true }, 'run', 'gpt-6.2-sol', 'medium'],
-    [{ task: 'Исправь код и запусти тесты', role: 'текст', write: true, full_access: true }, 'run', 'gpt-6.2-sol', 'medium'],
-    [{ task: 'Выполни `npm test` после того, как исправишь код', role: 'совет', write: true, full_access: true }, 'run', 'gpt-6.2-sol', 'medium'],
-    [{ task: 'Проверь правку кода. Выполни node tests/run.js', role: 'совет', write: true, full_access: true }, 'run', 'gpt-6.2-sol', 'medium'],
-    [{ task: 'Запусти тесты для правки кода', write: true }, 'write', 'gpt-6.2-sol', 'high'],
-    [{ task: 'Сохрани материалы отчёта', role: 'совет', write: true, full_access: true }, 'write', 'gpt-6.2-sol', 'high'],
-    [{ task: 'подготовь отчёт', role: 'текст', write: true, full_access: true }, 'write', 'gpt-6.2-sol', 'high'],
-    [{ task: 'напиши тесты', write: true, full_access: true }, 'write', 'gpt-6.2-sol', 'high'],
-    [review, 'review_code', 'gpt-6.2-sol', 'high'],
-    [{ ...review, stageLevel: 'высокий' }, 'review_high', 'gpt-6.2-astra', 'high'],
-    [{ ...review, task: 'Голос #a1234567 ' + 'b'.repeat(40) }, 'review_high', 'gpt-6.2-astra', 'high'],
+    [{ task: 'прочитай', files: ['report.md'] }, 'read', 'gpt-6.3-astra', 'high'],
+    [{ task: 'запусти тесты', write: true, full_access: true }, 'run', 'gpt-6.3-astra', 'medium'],
+    [{ task: 'Исправь код и запусти тесты', role: 'текст', write: true, full_access: true }, 'write', 'gpt-6.3-astra', 'high'],
+    [{ task: 'Выполни `npm test` после того, как исправишь код', role: 'совет', write: true, full_access: true }, 'write', 'gpt-6.3-astra', 'high'],
+    [{ task: 'Проверь правку кода. Выполни node tests/run.js', role: 'совет', write: true, full_access: true }, 'run', 'gpt-6.3-astra', 'medium'],
+    [{ task: 'Запусти тесты для правки кода', write: true }, 'write', 'gpt-6.3-astra', 'high'],
+    [{ task: 'Сохрани материалы отчёта', role: 'совет', write: true, full_access: true }, 'write', 'gpt-6.3-astra', 'high'],
+    [{ task: 'подготовь отчёт', role: 'текст', write: true, full_access: true }, 'write', 'gpt-6.3-astra', 'high'],
+    [{ task: 'напиши тесты', write: true, full_access: true }, 'write', 'gpt-6.3-astra', 'high'],
+    [review, 'review_code', 'gpt-6.3-astra', 'high'],
+    [{ ...review, stageLevel: 'высокий' }, 'review_high', 'gpt-6.3-astra', 'high'],
+    [{ ...review, task: 'Голос #a1234567 ' + 'b'.repeat(40) }, 'review_high', 'gpt-6.3-astra', 'high'],
   ];
   for (const [args, cls, model, effort] of cases) assert.deepEqual(pick(mc.choose('codex', args)), { class: cls, model, effort });
 });
@@ -61,13 +89,13 @@ T('Kimi — чтение low, совет с материалом high, пров�
   assert.equal(mc.choose('kimi', { role: 'совет', task: 'x', level: 'strong' }).effort, 'max');
 });
 
-T('cache-622: DeepSeek — review_high на deepseek-v4-pro, обычная проверка и код — flash; level=strong — v4-pro', () => {
+T('DeepSeek — обычная и высокая проверка, голос и level=strong выбирают Flash', () => {
   const ds = a => { const c = mc.choose('deepseek', a); return [c.class, c.model]; };
   assert.deepEqual(ds({ role: 'проверка', task: 'оцени ответ' }), ['review', 'deepseek-flash']);
   assert.deepEqual(ds({ role: 'проверка', task: 'проверь патч', file: 'x.js' }), ['review', 'deepseek-flash']);
-  assert.deepEqual(ds({ role: 'проверка', task: 'x', stageLevel: 'высокий' }), ['review_high', 'deepseek-v4-pro']);
-  assert.deepEqual(ds({ role: 'проверка', task: 'Голос #a1234567 ' + 'b'.repeat(40) }), ['review_high', 'deepseek-v4-pro']);
-  assert.deepEqual(ds({ role: 'совет', task: 'x', level: 'strong' }), ['уровень strong', 'deepseek-v4-pro']);
+  assert.deepEqual(ds({ role: 'проверка', task: 'x', stageLevel: 'высокий' }), ['review_high', 'deepseek-flash']);
+  assert.deepEqual(ds({ role: 'проверка', task: 'Голос #a1234567 ' + 'b'.repeat(40) }), ['review_high', 'deepseek-flash']);
+  assert.deepEqual(ds({ role: 'совет', task: 'x', level: 'strong' }), ['уровень strong', 'deepseek-flash']);
   assert.deepEqual(ds({ role: 'совет', task: 'x', level: 'normal' }), ['уровень normal', 'deepseek-flash']);
 });
 
@@ -99,12 +127,12 @@ T('Antigravity rezhim=pravka → write (hydrogen-high), не read/hydrogen-low',
   assert.equal(mc.classify('antigravity', { poruchenie: 'почини', rezhim: 'pravka', fayl: 'x.js' }), 'write');
 });
 
-// (3) Литературный текст Antigravity → модель текста (argon-high), даже коротким поручением, если роль «текст» или режим text с содержанием.
-T('литературный текст Antigravity → модель текста (argon-high)', () => {
-  assert.equal(mc.choose('antigravity', { poruchenie: 'напиши рассказ про осень', role: 'текст', rezhim: 'tekst' }).model, 'gemini-4-argon-high');
+// (3) Литературный текст Antigravity → модель текста (neon-high — временная замена Argon), даже коротким поручением, если роль «текст» или режим text с содержанием.
+T('литературный текст Antigravity → модель текста (neon-high — временная замена Argon)', () => {
+  assert.equal(mc.choose('antigravity', { poruchenie: 'напиши рассказ про осень', role: 'текст', rezhim: 'tekst' }).model, 'gemini-4-neon-high');
   // Содержательное (длинное) поручение в режиме text без явной роли — тоже литературный текст (длиннее «простого вопроса»).
   assert.equal(mc.choose('antigravity', { poruchenie: 'сочини развёрнутый лирический текст о зимнем утре: образность, настроение, ритм прозы; не меньше страницы; избегай штампов, держи единый тон и внутреннюю логику образа от первой до последней фразы, чтобы читалось как цельный отрывок', rezhim: 'tekst' }).class, 'text');
-  assert.deepEqual(pick(mc.choose('codex', { task: 'напиши текст', role: 'текст' })), { class: 'text', model: 'gpt-6.2-sol', effort: 'high' });
+  assert.deepEqual(pick(mc.choose('codex', { task: 'напиши текст', role: 'текст' })), { class: 'text', model: 'gpt-6.3-astra', effort: 'high' });
 });
 
 // (4) Явно названная модель/уровень НЕ подменяются (слово вызывающего сильнее таблицы).
@@ -126,12 +154,12 @@ T('выбор моста попадает в аргументы Codex (-m / mode
   const args = ['-a', 'never', 'exec'];
   if (job.model !== undefined) args.push('-m', job.model);
   if (job.effort !== undefined) args.push('-c', 'model_reasoning_effort="' + job.effort + '"');
-  assert(args.includes('-m') && args.includes('gpt-6.2-sol'), 'модель в -m: ' + args.join(' '));
+  assert(args.includes('-m') && args.includes('gpt-6.3-astra'), 'модель в -m: ' + args.join(' '));
   assert(args.some(x => x === 'model_reasoning_effort="low"'), 'уровень в -c: ' + args.join(' '));
   const line = mc.line('codex', chosen);
   assert.match(line, /выбрал мост/);
   assert.match(line, /класс: simple/);
-  assert.match(line, /gpt-6\.2-sol low/);
+  assert.match(line, /gpt-6\.3-astra low/);
 });
 
 // (6) Antigravity: выбор доходит до --model (не остаётся моделью по умолчанию приложения). Когда модель не названа,
@@ -144,6 +172,58 @@ T('выбор Antigravity доходит до --model', () => {
   const m = { id: model || null };
   if (m.id) baseArgs.push('--model', m.id);
   assert(baseArgs.includes('--model') && baseArgs.includes('gemini-4-hydrogen-low'), 'модель в --model: ' + baseArgs.join(' '));
+});
+
+for (const who of Object.keys(mc.LEVELS)) for (const level of mc.LEVEL_NAMES) {
+  T(who + ' / ' + level + ': уровень на всех классах, голос и явная модель', () => {
+    const review = { role: 'проверка', task: 'Проверить' }, expected = mc.LEVELS[who][level];
+    for (const a of [{ task: '2+2?' }, { text: 'текст' }, { role: 'совет' }, { role: 'текст' }, { write: true },
+      { full_access: true }, review]) {
+      const row = mc.choose(who, { ...a, level });
+      assert(row.byLevel);
+      if (who === 'antigravity' && a.role === 'текст') {
+        assert.equal(row.class, 'text');
+        assert.equal(row.model, level === 'fast' ? 'gemini-4-neon-low' : 'gemini-4-neon-high');
+      } else assert.deepEqual([row.model, row.effort], [expected.model ?? null, expected.effort ?? null]);
+    }
+    for (const extra of [{ stageLevel: 'высокий' }, { replaces: 'другой' }, { replacementEvidence: { observed: [] } }, { changeReview: { name: 'change' } }, { task: '#12345678 ' + 'c'.repeat(40) }, {}]) {
+      const high = !!(extra.stageLevel || extra.replaces || extra.replacementEvidence);
+      const vote = !!(extra.changeReview || extra.task || high);
+      for (const file of ['a.md', 'a.diff']) {
+        const a = { ...review, ...extra, level, file };
+        const row = mc.choose(who, a), ignored = vote && level !== 'strong';
+        let want = ignored ? mc.TABLE[who].review_high : expected;
+        if (!ignored && who === 'antigravity' && file === 'a.diff' && level !== 'fast') {
+          want = { model: level === 'strong' ? 'gemini-4-neon-high' : 'gemini-4-neon-low' };
+          assert.equal(row.fallback, 'gemini-4-hydrogen-high');
+        }
+        assert.deepEqual([row.model, row.effort], [want.model ?? null, want.effort ?? null]);
+        assert.equal(mc.line(who, row).includes('проигнорирован'), ignored);
+        if (ignored) {
+          assert.equal(row.class, 'review_high');
+          assert.match(mc.line(who, row), high ? /высокого этапа/ : /голос по изменению/);
+        }
+        assert.equal(mc.choose(who, { ...a, model: 'explicit' }).model, 'explicit');
+        assert.equal(mc.choose(who, { ...a, effort: 'low' }).effort, 'low');
+      }
+    }
+  });
+}
+
+T('629: явное назначение одного поля сохраняет второе из уровня или класса', () => {
+  for (const who of ['codex', 'kimi', 'antigravity']) {
+    for (const level of [undefined, 'fast', 'normal', 'strong']) {
+      const args = { role: 'текст', task: 'Глава', level };
+      const row = mc.choose(who, args);
+      const modelOnly = mc.choose(who, { ...args, model: 'explicit' });
+      assert.deepEqual([modelOnly.model, modelOnly.effort], ['explicit', row.effort]);
+      const effortOnly = mc.choose(who, { ...args, effort: 'medium' });
+      assert.deepEqual([effortOnly.model, effortOnly.effort], [who === 'antigravity' ? 'gemini-4-neon-medium' : row.model, 'medium']);
+      assert(modelOnly.named && effortOnly.named);
+    }
+  }
+  assert.equal(mc.choose('unknown', { role:'проверка', changeReview:{}, level:'fast' }).model, null);
+  assert.equal(mc.choose('unknown', { role:'проверка', stageLevel:'высокий', level:'normal' }).class, 'review_high');
 });
 
 function pick(c) { return { class: c.class, model: c.model, effort: c.effort }; }

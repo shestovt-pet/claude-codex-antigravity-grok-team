@@ -3,7 +3,7 @@ const assert = require('assert/strict'), fs = require('fs'), path = require('pat
 const h = require('./fake-kimi'), f = h.setup(); f.active(); f.probe();
 const launch = require('../common/kimi-launch'); let c;
 async function send(task, extra = {}) {
-  const before = new Set(h.cards(f).map(j => j.id)); const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task, ...extra } });
+  const before = new Set(h.cards(f).map(j => j.id)); const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task, ...extra } });
   assert(!r.isError, h.text(r)); const j = h.cards(f).find(j => !before.has(j.id)); assert(j, h.text(r)); return h.wait(f, j.id);
 }
 async function waitFile(file) {
@@ -106,23 +106,29 @@ const tests = [
     const q = launch.parser(); q.push(fs.readFileSync(path.join(__dirname, 'fixtures/kimi/success.ndjson'))); assert.equal(q.finish(9).ok, false);
   }],
   ['MCP: четыре инструмента', async () => { c = await h.client(f); assert.deepEqual((await c.listTools()).tools.map(t => t.name).sort(), ['kimi_cancel', 'kimi_result', 'kimi_send', 'kimi_status']); }],
+  ['629: kimi_status показывает версию совместимой пробы через MCP', async () => {
+    const status = await c.callTool({ name:'kimi_status', arguments:{} });
+    assert(!status.isError,h.text(status));
+    assert.match(h.text(status), /версия: 2\.7\.2.*MCP проверен/);
+  }],
   ['служебные version/help и запись пробы: только явно; MOST_PROBE_ONLY не вызывает CLI', () => {
     assert(launch.inspect({ file: 'missing' }).skipped);
     const prev = process.env.MOST_PROBE_ONLY; process.env.MOST_PROBE_ONLY = '0';
     try {
-      const info = launch.inspect({ file: process.execPath, prefixArgs: [require.resolve('./fake-kimi')], cwd: f.root, tempFolder: f.root }); assert.equal(info.version, '2.5.3');
+      const info = launch.inspect({ file: process.execPath, prefixArgs: [require.resolve('./fake-kimi')], cwd: f.root, tempFolder: f.root }); assert.equal(info.version, '2.7.2');
       assert.throws(() => launch.recordCompatibility(info), /полного результата/);
-      launch.recordCompatibility({ ...info, delivery: true, parsing: true, detection: true }); assert(launch.compatibility(process.execPath));
+      assert.throws(() => launch.recordCompatibility({ ...info, delivery: true, parsing: true, detection: true }), /полного результата/);
+      launch.recordCompatibility({ ...info, delivery: true, parsing: true, detection: true, mcp: true }); assert(launch.compatibility(process.execPath));
     } finally { process.env.MOST_PROBE_ONLY = prev; }
   }],
   ['запрещённые параметры до карточки/копии/замка; проверка — только чтение; неизвестная модель (А1)', async () => {
     // Для всех ролей: full_access без write, continue_id (А2 не включено) и неизвестная модель отвергаются до карточки.
     for (const role of ['совет', 'текст', 'проверка']) for (const extra of [{ full_access: true }, { continue_id: '' }, { continue_id: 'old' }, { model: 'unknown' }]) {
-      const before = h.cards(f).length; const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'отказ', role, ...extra } }); assert(r.isError); assert.equal(h.cards(f).length, before);
+      const before = h.cards(f).length; const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'отказ', role, ...extra } }); assert(r.isError); assert.equal(h.cards(f).length, before);
     }
     // Роль «проверка» остаётся только для чтения: write/full_access отвергаются до карточки.
     for (const extra of [{ write: true }, { write: true, full_access: true }]) {
-      const before = h.cards(f).length; const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'отказ', role: 'проверка', ...extra } }); assert(r.isError); assert.equal(h.cards(f).length, before);
+      const before = h.cards(f).length; const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'отказ', role: 'проверка', ...extra } }); assert(r.isError); assert.equal(h.cards(f).length, before);
     }
     assert(!fs.existsSync(process.env.MOST_KIMI_WORK_ROOT));
   }],
@@ -153,7 +159,7 @@ const tests = [
       assert.equal(j.previous, null);
       return j;
     }
-    for (const [role, effort] of [['совет', 'low'], ['текст', 'high'], ['проверка', 'high']]) { // cache-622: обычная проверка — high
+    for (const [role, effort] of [['совет', 'high'], ['текст', 'high'], ['проверка', 'high']]) {
       const j = await check({ role }, effort);
       if (role !== 'проверка') { assert.equal(j.voteEligible, false, 'совет/текст: done, но не голос (А1/Б4)'); assert(j.voteIneligibleReason, 'причина неголосования сохранена'); }
     }
@@ -161,8 +167,9 @@ const tests = [
     await check({ role: 'проверка', level: 'strong', effort: 'low' }, 'low');
     await check({ role: 'совет', level: 'fast', effort: 'high' }, 'high');
     await check({ role: 'совет', level: 'normal', effort: 'max' }, 'max');
+    await check({ role: 'совет', model: 'kimi-code/k3', level: 'fast' }, 'low', 'kimi-code/k3');
     await check({ role: 'совет', model: 'kimi-code/k3', effort: 'max' }, 'max', 'kimi-code/k3');
-    await check({ role: 'совет', model: 'kimi-code/k3.1-pro-highspeed' }, 'low', 'kimi-code/k3.1-pro-highspeed');
+    await check({ role: 'совет', model: 'kimi-code/k3.1-pro-highspeed' }, 'high', 'kimi-code/k3.1-pro-highspeed');
   }],
   ['Kimi 2.7.2: квота из wire и журнала сеанса, без секретов и без ложного срабатывания на 429', async () => {
     const home = path.join(f.root, 'kimi-home-quota');
@@ -172,25 +179,27 @@ const tests = [
       const j = await send('FAKE:' + scenario, { role: 'проверка', force: true });
       try {
         const provider = 'provider.api_error: ' + evidence + ' (HTTP 429)';
-        assert.equal(j.status, 'waiting_quota', j.error);
+        assert.equal(j.status, 'failed', j.error);
         assert.equal(j.errorKind, 'quota');
         assert.equal(j.retryKind, 'quota');
-        assert(Date.parse(j.nextAttemptAt) > Date.parse(j.lastQuotaAt));
+        assert.equal(j.nextAttemptAt, null); assert.equal(j.routeFailure.kind, 'quota');
         assert.equal(j.diagnostic, provider);
         assert(j.error.includes(provider));
         const r = await c.callTool({ name: 'kimi_result', arguments: { id: j.id } });
         assert(h.text(r).includes(provider));
         assert.doesNotMatch(JSON.stringify(j) + h.text(r), /fake-secret|Bearer|See log|kimi-code\.log/i);
-        const paused = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'Другой вопрос' } });
-        assert.match(h.text(paused), /Лимит Kimi исчерпан/);
+        const paused = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'Другой вопрос' } });
+        assert(paused.isError); assert.match(h.text(paused), /^никто не доступен: kimi — лимит исчерпан/);
       } finally {
-        await c.callTool({ name: 'kimi_cancel', arguments: { id: j.id } });
+        const file = path.join(f.state, 'kimi-jobs', j.id, 'card.json');
+        fs.writeFileSync(file, JSON.stringify({ ...j, lastQuotaAt: new Date(0).toISOString() }));
       }
     }
     for (const scenario of ['wire-rate', 'wire-old-quota']) {
       const j = await send('FAKE:' + scenario, { role: 'проверка', force: true });
       assert.equal(j.status, 'failed', j.error);
       assert.equal(j.retryKind, undefined);
+      assert.notEqual(j.routeFailure?.kind, 'quota');
     }
     await c.close(); c = await h.client(f);
   }],
@@ -202,7 +211,7 @@ const tests = [
   ['отмена после захвата во время подготовки: нет запуска, отмена сохранена, замок отпущен', async () => {
     const barrier = path.join(f.root, 'prepare-barrier.json'), controller = await h.client(f);
     await c.close(); c = await h.client(f, 'claude', { MOST_FAKE_PREPARE_BARRIER: barrier });
-    const pending = c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:success', role: 'проверка' } });
+    const pending = c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:success', role: 'проверка' } });
     // Отказ send тоже наблюдается после освобождения барьера, без unhandled rejection.
     const response = pending.then(value => ({ value }), error => ({ error }));
     let prepared;
@@ -225,7 +234,7 @@ const tests = [
     const barrier = path.join(f.root, 'spawn-barrier.json'), trace = path.join(f.root, 'cancel-lock');
     const controller = await h.client(f, 'claude', { MOST_FAKE_CANCEL_LOCK_TRACE: trace });
     await c.close(); c = await h.client(f, 'claude', { MOST_FAKE_SPAWN_BARRIER: barrier });
-    const response = c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:wait', role: 'проверка' } }).then(value => ({ value }), error => ({ error }));
+    const response = c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:wait', role: 'проверка' } }).then(value => ({ value }), error => ({ error }));
     let atSpawn, cancellation;
     try {
       try {
@@ -248,7 +257,7 @@ const tests = [
     for (const fault of ['card-1', 'card-2', 'retry']) {
       const trace = path.join(f.root, 'stop-' + fault + '.jsonl');
       await c.close(); c = await h.client(f, 'claude', { MOST_FAKE_STOP_FAULT: fault, MOST_FAKE_STOP_TRACE: trace });
-      const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:child', role: 'проверка' } }); assert(!r.isError, h.text(r));
+      const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:child', role: 'проверка' } }); assert(!r.isError, h.text(r));
       const job = h.cards(f).find(j => j.status === 'running'); assert(job?.childPid);
       const descendant = await waitFile(path.join(job.tempFolder, 'child.json'));
       const result = await c.callTool({ name: 'kimi_cancel', arguments: { id: job.id } }); assert(!result.isError, h.text(result));
@@ -264,7 +273,7 @@ const tests = [
     await c.close(); c = await h.client(f);
   }],
   ['stopReason останавливает ребёнка даже с running в карточке', async () => {
-    const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:wait' } }); assert(!r.isError, h.text(r));
+    const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:wait' } }); assert(!r.isError, h.text(r));
     const j = h.cards(f).find(j => j.status === 'running'); assert(j?.childPid);
     const locks = require('../common/locks'), lock = await locks.waitLock('kimi_job', j.id, { jobId: j.id }, 8000); assert(lock.ok);
     try { const file = path.join(f.state, 'kimi-jobs', j.id, 'card.json'), card = JSON.parse(fs.readFileSync(file)); card.stopReason = 'cancel'; fs.writeFileSync(file, JSON.stringify(card)); }
@@ -276,7 +285,7 @@ const tests = [
     const external = path.join(f.root, 'extra.txt'); fs.writeFileSync(external, 'внешний материал');
     for (const entry of ['extra.txt', { path: 'extra.txt' }, { file: 'extra.txt' }, null, 42, [], {}, { path: 42 }, '']) {
       fs.writeFileSync(work, JSON.stringify({ name: 'material-types', folder: f.root, stages: [{ id: 'stage', title: 'материал', material: [entry] }] }));
-      const before = new Set(h.cards(f).map(j => j.id)), r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:success', work: 'material-types', stage: 'stage', role: 'совет' } });
+      const before = new Set(h.cards(f).map(j => j.id)), r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:success', work: 'material-types', stage: 'stage', role: 'совет' } });
       if (typeof entry === 'string' && entry || entry?.path === 'extra.txt' || entry?.file === 'extra.txt') {
         assert(!r.isError, h.text(r)); const card = h.cards(f).find(j => !before.has(j.id)), ended = await h.wait(f, card.id);
         assert.equal(ended.status, 'done', ended.error); assert.deepEqual(ended.material, [external]); assert(ended.readOnlyCheck.coveredRoots.includes(fs.realpathSync(external)));
@@ -284,7 +293,7 @@ const tests = [
     }
   }],
   ['отмена дерева: дочерний процесс завершён, замок отпущен', async () => {
-    const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:child' } }); assert(!r.isError, h.text(r));
+    const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:child' } }); assert(!r.isError, h.text(r));
     const j = h.cards(f).find(j => j.status === 'running'); assert(j);
     const childFile = path.join(j.tempFolder, 'child.json'); for (let i = 0; i < 100 && !fs.existsSync(childFile); i++) await new Promise(r => setTimeout(r, 50)); assert(fs.existsSync(childFile));
     await c.callTool({ name: 'kimi_cancel', arguments: { id: j.id } }); const ended = await h.wait(f, j.id); assert.equal(ended.status, 'cancelled', ended.error); assert(ended.stopConfirmed);
@@ -293,7 +302,7 @@ const tests = [
   ['отмена и явный deadline имеют приоритет над текстом отказа; поздний ответ отдельный', async () => {
     for (const cause of ['cancel', 'deadline']) {
       const before = new Set(h.cards(f).map(j => j.id));
-      const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:late', role: 'проверка' } }); assert(!r.isError, h.text(r));
+      const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:late', role: 'проверка' } }); assert(!r.isError, h.text(r));
       const j = h.cards(f).find(j => !before.has(j.id)), stream = path.join(f.state, 'kimi-jobs', j.id, 'stream.ndjson');
       for (let i = 0; i < 100 && (!fs.existsSync(stream) || !fs.readFileSync(stream, 'utf8').includes('assistant')); i++) await new Promise(r => setTimeout(r, 50));
       assert(fs.readFileSync(stream, 'utf8').includes('assistant'));
@@ -329,7 +338,7 @@ const tests = [
       const guest = await h.client(f, from, env);
       try {
         const toolNames = (await guest.listTools()).tools.map(t => t.name); assert(toolNames.includes('kimi_send'), from + ': ' + toolNames.join(','));
-        const before = new Set(h.cards(f).map(j => j.id)); const r = await guest.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:success', role: 'проверка' } }); assert(!r.isError, from + ': ' + h.text(r));
+        const before = new Set(h.cards(f).map(j => j.id)); const r = await guest.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task: 'FAKE:success', role: 'проверка' } }); assert(!r.isError, from + ': ' + h.text(r));
         const queued = h.cards(f).find(j => !before.has(j.id)); assert(queued); const j = await h.wait(f, queued.id); assert.equal(j.status, 'done', from + ': ' + j.error); assert.equal(j.from, from === 'claude-print' ? 'claude' : from);
         const answer = await guest.callTool({ name: 'kimi_result', arguments: { id: j.id } }); assert.match(h.text(answer), /Число: 42/);
         const afterResult = h.cards(f).find(x => x.id === j.id);
@@ -371,6 +380,20 @@ const tests = [
     const child = JSON.parse(fs.readFileSync(path.join(j.tempFolder, 'child.json')));
     assert.equal(child.pid, process.pid); assert.equal(j.status, 'stop_unconfirmed'); assert(j.observedPids.includes(child.pid)); assert(require('../common/live-jobs').cardPids(j).includes(child.pid));
     { const dl = require('../common/write-lock').acquire(folder); assert.equal(dl.ok, true, 'A4: чтение не держит папку'); dl.release(); } assert.throws(() => require('../common/kimi-review').evidence(j));
+  }],
+  ['квота Kimi по умолчанию передаёт поручение в Antigravity', async () => {
+    await c.close(); c = await h.client(f, 'claude', { AGY_PATH: path.join(__dirname, 'fake-agy.js') });
+    const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:quota', force: true } });
+    assert(!r.isError, h.text(r));
+    const id = /Номер поручения: (\S+)/.exec(h.text(r))?.[1];
+    assert(id, h.text(r));
+    const done = await c.callTool({ name: 'kimi_result', arguments: { id, wait_sec: 20 } });
+    assert(!done.isError, h.text(done));
+    assert.match(h.text(done), /переброшено: kimi → antigravity/);
+    assert.match(h.text(done), /Новый текст/);
+    const old = h.cards(f).find(card => card.id === id);
+    assert.equal(old.status, 'rerouted');
+    assert.equal(old.routeFailure.kind, 'quota');
   }],
 ];
 h.run(tests).finally(async () => { if (c) await c.close(); });

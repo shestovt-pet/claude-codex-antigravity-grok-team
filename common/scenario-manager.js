@@ -15,7 +15,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 // НАСТОЯЩУЮ карточку участника на диске; происхождение помечается scenario/scenarioKey/scenarioBy.
 function productionDeps(stateDir, S, by) {
   return {
-    runner: require('./scenario-senders').senderRunner(stateDir, S),
+    runner: require('./scenario-senders').routedRunner(stateDir, S),
     // team-v63 (п.6): onChild даёт ведущему циклу ссылку на процесс крючка, чтобы stop снял его дерево процессов.
     invokeHook: (St, payload, onChild) => scenario.spawnHook(St, payload, { onChild }),
     now: () => Date.now(), nowIso: scenario.nowIso, sleep,
@@ -81,7 +81,7 @@ function launch(stateDir, id, deps, opts = {}) {
 function repend(S) {
   for (const j of Object.values(S.jobs || {})) if (j.status === 'running' || j.status === 'sending') {
     j.status = 'pending';
-    if (j.member && j.requestId) { j.resume = true; j.resuming = true; }
+    if (j.requestId) { j.resume = true; j.resuming = true; }
     else { j.resume = false; j.jobId = null; j.attempts = (j.attempts || 0) + 1; }
   }
 }
@@ -96,7 +96,7 @@ function unpauseBalance(S) {
 function requireChat() {
   const acc = require('./access');
   // Права: start/stop/resume — любой доказанный чат (или дирижёр). Поручение-исполнитель (гость, но не чат) — отказ.
-  if (!acc.chatSession() && acc.guest()) throw Error('Сценарии запускает и ведёт доказанный чат участника связки, не поручение-исполнитель.');
+  if (acc.jobSession() || !acc.chatSession() && acc.guest()) throw Error('Сценарии запускает и ведёт доказанный чат участника связки, не поручение-исполнитель.');
 }
 
 async function command(a, opts = {}) {
@@ -115,7 +115,8 @@ async function command(a, opts = {}) {
   if (action === 'start') {
     // team-v63 (А): происхождение — доказанный чат, запустивший сценарий (в карточках поручений scenarioBy).
     let by; try { by = require('./access').client(); } catch {}
-    const S = scenario.create(stateDir, { scenarioFile: a.scenario_file, hook: a.hook, parallel: a.parallel, by });
+    const principal = require('./job-admission').principal();
+    const S = scenario.create(stateDir, { scenarioFile: a.scenario_file, hook: a.hook, parallel: a.parallel, by, principal });
     launch(stateDir, S.id, opts.deps || productionDeps(stateDir, S, by));
     return 'Сценарий ' + S.id + ' запущен. РИСК: ' + scenario.riskLine(S) + '\n' + scenario.statusLine(S) + '\nСостояние: ' + scenario.dirOf(stateDir, S.id);
   }
@@ -140,13 +141,16 @@ async function command(a, opts = {}) {
     const unconfirmed = [];
     if (runner) for (const j of toCancel) {
       const spec = j.jobId || { member: j.member, requestId: j.requestId };
-      let res; try { res = await runner.cancel(spec, j.member); } catch {}
-      if (res && res.confirmed === false) unconfirmed.push((res.id || j.jobId || j.requestId) + ' (' + j.member + ')');
+      try {
+        const res = await runner.cancel(spec, j.member);
+        if (res?.confirmed !== true) unconfirmed.push((res?.id || j.jobId || j.requestId) + ' — ' +
+          (res?.reason || res?.status || 'мост не получил подтверждение'));
+      } catch (e) { unconfirmed.push((j.jobId || j.requestId) + ' — ' + e.message); }
     }
     if (ownRunner) { try { await runner.close?.(); } catch {} }
     // Ответ честен: «отменены» — только если отмены вызваны и подтверждены; иначе называем, что не подтверждено.
     const tail = unconfirmed.length
-      ? 'остановлен; отмена НЕ подтверждена: ' + unconfirmed.join(', ') + ' — возможен двойной расход.'
+      ? 'остановлен; остановка НЕ подтверждена: ' + unconfirmed.join(', ') + ' — возможен двойной расход.'
       : 'остановлен (идущие поручения отменены).';
     return 'Сценарий ' + id + ' ' + tail + '\n' + scenario.statusLine(scenario.loadState(stateDir, id));
   }
@@ -165,8 +169,7 @@ async function command(a, opts = {}) {
     // stopped (или running без живого владельца): поднимаем. Подготовка (repend + running) — ТОЛЬКО под замком внутри launch
     // (Б2). repend переотправляет тем же request_id; конечную карточку прежней попытки (отменена/осиротела) распознаёт poll и
     // повторяет ТОМУ ЖЕ участнику новой попыткой — fresh наугад больше не ставим (Б7).
-    let by; try { by = require('./access').client(); } catch {}
-    launch(stateDir, id, opts.deps || productionDeps(stateDir, S, by), { prep: St => { repend(St); unpauseBalance(St); St.status = 'running'; delete St.error; delete St.warnings; } });
+    launch(stateDir, id, opts.deps || productionDeps(stateDir, S, S.by), { prep: St => { repend(St); unpauseBalance(St); St.status = 'running'; delete St.error; delete St.warnings; } });
     return 'Сценарий ' + id + ' возобновлён.\n' + scenario.statusLine(scenario.loadState(stateDir, id));
   }
   throw Error('Неизвестное действие сценария: ' + action);

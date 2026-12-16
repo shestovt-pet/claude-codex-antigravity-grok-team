@@ -11,8 +11,8 @@ async function main(args = process.argv.slice(2)) {
   files.push('team-v17-rules.js', 'team-v23.js', 'team-v24.js', 'team-v25.js', 'team-v27.js', 'team-v28.js', 'team-v29.js');
   files.push('team-v18-word.js', 'team-v18-change.js');
   files.push('team-v19-claude-word.js', 'team-v21-paths.js', 'team-v22-full-access.js');
-  files.push('kimi-server.js', 'kimi-material.js', 'kimi-votes.js', 'kimi-deploy.js', 'kimi-full.js', 'kimi-probe.js');
-  files.push('qwen-server.js');
+  files.push('kimi-rights-628.js', 'kimi-server.js', 'kimi-material.js', 'kimi-votes.js', 'kimi-deploy.js', 'kimi-full.js', 'kimi-probe.js', 'kimi-send-630.js');
+  files.push('qwen-server.js', 'card-read-enoent.js');
   files.push('admission-orphans.js');
   files.push('team-v58-any-chat.js', 'team-v58-chat-origin.js', 'team-v58-status.js', 'team-v58-cleanup.js', 'team-v58-kimi-config.js');
   files.push('team-v59-owner-word.js', 'team-v59-p3.js', 'team-v59-p2.js', 'team-v59-model-choice.js', 'team-v59-late-word.js');
@@ -23,6 +23,8 @@ async function main(args = process.argv.slice(2)) {
   files.push('cache-622.js');
   files.push('deepseek-balance.js');
   files.push('install-gate-simple.js');
+  files.push('route-626.js');
+  files.push('advice-627.js');
   if (args.some(f => !files.includes(f))) throw Error('Неизвестный набор тестов.');
   const temp = fs.mkdtempSync(path.join(__dirname, '.tmp-windows-'));
   fs.writeFileSync(log, '');

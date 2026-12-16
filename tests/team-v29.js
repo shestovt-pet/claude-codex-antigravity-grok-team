@@ -135,6 +135,7 @@ test('О10: настоящий MCP, текущий состав квот, пер
       await require('../common/quota-line').refreshLineCache({ state: path.join(root, 'state/team'), binary: path.join(__dirname, 'fake-codex.js') });
       const text = await server.call(false); console.log('О10 ' + (crowded ? 'с избытком' : 'без лишнего') + ': ' + text.length + ' знаков');
       assert(text.length <= 3000, text);
+      assert.match(text, /Рутина за сутки \/ 7 суток · Qwen 0\/0/);
       for (const marker of ['Квоты:', 'Claude Desktop', 'Gemini 4 Argon', 'Gemini 3.8 Flash', 'Claude Opus 5.5', 'Claude Sonnet 5.5', 'GPT-OSS 120B', 'обычное распределение',
         'Запасной режим: дирижёр Codex', 'Статус пользователю', 'Работы: завершено', 'нужно решение по 30', 'running-', 'applying', '#45e7aa10', 'Изменение в работе', 'broken', 'перезапуск не запущен', 'Пауза перезапуска: операция pause-o10', 'исполнитель жив', 'старые серверы не принимают новые поручения', 'Расхождения подключений', 'Дальше:']) assert(text.includes(marker), marker + '\n' + text);
       assert.equal((text.match(/Статус пользователю/g) || []).length, 1);
@@ -586,7 +587,7 @@ function executorHarness(who) {
   process.env.AGY_PATH = path.join(__dirname, 'fake-agy.js');
   const filename = path.join(ROOT, 'servers', who, 'index.js'), m = new Module(filename, module); m.filename = filename; m.paths = Module._nodeModulePaths(path.dirname(filename));
   // Якорь по началу строки (team-v62 добавил вложенный `  (async () => {` в бутстрап — без `\n` срез резал его посередине).
-  const source = fs.readFileSync(filename).toString('utf8'), end = source.lastIndexOf('\n(async () => {'); assert(end > 0);
+  const source = fs.readFileSync(filename).toString('utf8'), end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {')); assert(end > 0);
   const tail = who === 'codex' ? `
 execute = async (j, l) => { if (l) await l.release(); };
 module.exports = { send, queue, list, load, setServer: value => { restartServer = value; } };

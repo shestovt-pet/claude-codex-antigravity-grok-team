@@ -74,9 +74,32 @@ test('(а) краткая team_status не вызывает refreshWork/stage-ga
     assert.ok(/Демо/.test(brief), 'строка прогресса работы в краткой сводке есть (из сохранённого состояния)');
 
     refreshCount = 0;
-    try { await t.status(null, null, false, true); } catch { /* тяжёлые секции full (git и пр.) ловятся самим status */ }
+    const full = await t.status(null, null, false, true);
     assert.ok(refreshCount >= 1, 'full переоценивает этапы через refreshWork (вызовов: ' + refreshCount + ')');
+    assert.match(brief, /Рутина за сутки \/ 7 суток ·/);
+    for (const caption of ['Рутина за сутки ·', 'Рутина за 7 суток ·']) assert(full.includes(caption));
   } finally { Team.prototype.refreshWork = orig; }
+});
+test('route-626: сутки и неделя, Qwen, именные и автоматические отправки, токены', () => {
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  const card = (id, days, taskClass, routeSelection, tokens, status = 'done') => ({ id, taskClass, routeSelection, tokens, status,
+    startedAt: new Date(now - days * 86400000).toISOString(), finishedAt: new Date(now - days * 86400000).toISOString() });
+  const named = card('today', 0.1, 'simple', 'named', { tokens_in: 20, tokens_out: 4 });
+  const jobs = {
+    qwen: [card('qwen-a', 0.1, 'simple', 'auto'), card('qwen-b', 2, 'read', 'named'), card('qwen-live', 0.1, 'read', 'auto', null, 'queued')],
+    codex: [named, { ...named, archived: true }, card('review', 0.1, 'review', 'named', { tokens_in: 50, tokens_out: 40 })],
+    deepseek: [card('partial', 0.2, 'read', 'auto', { tokens_out: 5 }, 'rerouted')],
+    kimi: [card('week', 3, 'read', 'named', null), card('old', 8, 'read', 'named', { tokens_in: 90, tokens_out: 90 })],
+    claude: [card('week-auto', 4, 'simple', 'auto', { tokens_in: 10, tokens_out: 1 })],
+  };
+  const { routineLines } = require('../common/summary');
+  assert.deepEqual(routineLines(jobs, now), [
+    'Рутина за сутки · Qwen выполнила 1 · в облако по названию: codex 1 · автовыбор: 1 · облачные токены вход/выход: 20/9 · токены неизвестны: 1',
+    'Рутина за 7 суток · Qwen выполнила 2 · в облако по названию: codex 1, kimi 1 · автовыбор: 2 · облачные токены вход/выход: 30/10 · токены неизвестны: 2',
+  ]);
+  assert.deepEqual(routineLines(jobs, now, { compact: true }), [
+    'Рутина за сутки / 7 суток · Qwen 1/2 · по названию: codex 1/1, kimi 0/1 · авто 1/2 · облачные токены вх/вых 20/9 и 30/10 · токены неизвестны: 1/2',
+  ]);
 });
 
 // ---------- (б1) scratch-folder: без role и без записи → «совет» + служебная папка (codex/deepseek/kimi) ----------
@@ -142,19 +165,19 @@ test('(в) quota.quotaExhausted/providerLine: распознаёт призна�
   assert.doesNotMatch(clean, /C:\\/, 'пути убраны');
 });
 
-test('(в) исполнитель Kimi с выводом «usage limit» и код 1 → waiting_quota + «Лимит Kimi исчерпан», не «код 1»; обычный код 1 — failed', async () => {
+test('(в) исполнитель Kimi с выводом «usage limit» и код 1 → failed с отметкой квоты + «Лимит Kimi исчерпан», не «код 1»; обычный код 1 — failed', async () => {
   const h = require('./fake-kimi');
   const f = h.setup(); f.active(); f.probe();
   const c = await h.client(f);
   const sendK = async (task) => {
     const before = new Set(h.cards(f).map(j => j.id));
     // team-v63 (п.5): цепочка проверочных отправок через действующую waiting_quota — force, иначе мост их не запустит.
-    const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task, role: 'проверка', force: true } });
+    const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task, role: 'проверка', force: true } });
     assert(!r.isError, h.text(r)); const j = h.cards(f).find(j => !before.has(j.id)); assert(j, h.text(r)); return h.wait(f, j.id);
   };
   try {
     const q = await sendK('FAKE:quota');
-    assert.equal(q.status, 'waiting_quota', JSON.stringify(q));
+    assert.equal(q.status, 'failed', JSON.stringify(q)); assert.equal(q.routeFailure.kind, 'quota');
     assert.equal(q.retryKind, 'quota', 'механизм квоты — тот же, что у других (retryKind=quota)');
     assert.ok(q.lastQuotaAt, 'зафиксировано время исчерпания');
     assert.match(q.error, /Лимит Kimi исчерпан/, 'понятное сообщение владельцу');

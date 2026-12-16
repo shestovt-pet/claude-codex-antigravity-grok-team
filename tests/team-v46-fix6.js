@@ -9,7 +9,7 @@ module.exports = ({ test, f, client, text }) => {
   function internals(who, names) {
     const file = path.resolve(__dirname, '../servers', who, 'index.js'), m = new Module(file, module);
     m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
-    const src = fs.readFileSync(file, 'utf8'), end = src.lastIndexOf('\n(async () => {');
+    const src = fs.readFileSync(file, 'utf8'), end = Math.max(src.lastIndexOf('\n(async () => {'), src.lastIndexOf('\nasync function start() {'));
     assert(end > 0); m._compile(src.slice(0, end) + (who === 'antigravity' ? "\nrestartServer = restartHold.server(STATE_DIR, 'antigravity');" : '') + '\nmodule.exports = { ' + names + ' };', file);
     return m.exports;
   }

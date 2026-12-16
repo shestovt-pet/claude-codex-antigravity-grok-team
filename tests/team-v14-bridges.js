@@ -74,11 +74,19 @@ for (const who of ['codex', 'antigravity', 'grok']) test('12е: оба after_job
   const b = await server(who, true);
   try {
     const args = { folder: project, model: 'gemini-3.1-pro-high', mode: 'text', task: s.version + ' Альфа Бета', work: w.name, stage: s.id, owner: 'test', role: 'проверка', replaces: { who: replaced, reason: 'авария', after_job: ['negative-a', 'negative-b'] } };
+    const incomplete = { ...args, replaces: { ...args.replaces, after_job: ['negative-a'] } };
+    const bad = await call(b, who + '_send', incomplete);
+    assert(bad.error, bad.text);
+    assert.match(bad.text, /последние/);
     const r = await call(b, who + '_send', args); assert(!r.error, r.text);
     const j = require('../common/team-store').list(who, false).jobs.find(j => (j.workName || j.work) === w.name && j.replaces);
     const brief = who === 'grok' ? fs.readFileSync(path.join(state, 'grok/briefs', j.id + '.md'), 'utf8') : who === 'antigravity' ? j.retry.stdin : j.task;
     for (const id of ['negative-a', 'negative-b']) assert.equal(brief.split('ЗАМЕЧАНИЕ-' + id).length, 2);
-    const bad = await call(b, who + '_send', { ...args, replaces: { ...args.replaces, after_job: ['negative-a'] } }); assert(bad.error); assert.match(bad.text, /последние/);
+    if (who !== 'grok') {
+      const occupied = await call(b, who + '_send', incomplete);
+      assert(occupied.error, occupied.text);
+      assert.match(occupied.text, /семья уже заняла место/);
+    }
   } finally { await b.close(); }
 });
 test('12н: замена необязательного помощника отклонена, регистрация не меняется', async () => {

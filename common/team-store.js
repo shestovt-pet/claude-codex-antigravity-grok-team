@@ -29,6 +29,8 @@ function read(file) {
 //    завершённых карточек на каждый вызов; полные карточки — только для незавершённых и свежих, окно 24 ч»).
 // Проверка хешей и байтов (review/source) идёт отдельным read(file) мимо кэша. Исчезнувшие имена чистятся из кэша.
 const scanCache = new Map(); // dir -> Map(name -> { mtimeNs(строка), size(число), job, cardFile })
+const pendingIndexes = new Set();
+const bundleOnly = who => who === 'antigravity' || require('./members').adapterOf(who) === 'agy-cli';
 const STABLE_STATUS = new Set(['done', 'applied', 'cancelled', 'failed', 'lost']);
 function stableCard(job, now) {
   return job && STABLE_STATUS.has(job.status) && !job.stopUnconfirmed && Date.parse(job.startedAt || job.createdAt || 0) < now - 86400000;
@@ -82,13 +84,14 @@ function saveDiskIndex(dir, cache, keepWrites) {
     const tmp = file + '.tmp-' + process.pid;
     fs.writeFileSync(tmp, JSON.stringify({ v: 1, at: Date.now(), entries }));
     fs.renameSync(tmp, file);
+    pendingIndexes.delete(dir);
   } catch {}
 }
 
 // Сканирование сохраняет ошибки действующего хранилища и архива отдельно.
-function scan(who, includeArchive = true) {
+function scan(who, includeArchive = true, { persist = true } = {}) {
   const r = roots();
-  const bundleStore = who === 'antigravity' || require('./members').adapterOf(who) === 'agy-cli';
+  const bundleStore = bundleOnly(who);
   const now = Date.now();
   return [[r[who], false], ...(who === 'codex' && includeArchive && r.archive ? [[r.archive, true]] : [])].map(([dir, archived]) => {
     const jobs = [], errors = [];
@@ -110,7 +113,7 @@ function scan(who, includeArchive = true) {
       try {
         const hit = cache.get(name);
         // Стабильная карточка — отдаём из кэша/индекса без единого обращения к диску (кроме перечисления каталога выше).
-        if (hit && stableCard(hit.job, now)) { seen.add(name); jobs.push({ ...hit.job, archived, cardFile: hit.cardFile }); continue; }
+        if (hit && stableCard(hit.job, now)) { seen.add(name); jobs.push({ ...hit.job, archived: archived || !!hit.job.archived, cardFile: hit.cardFile }); continue; }
         const entStat = fs.statSync(entry, { bigint: true });
         const bundle = bundleStore || entStat.isDirectory();
         const cardFile = bundle ? path.join(entry, 'card.json') : entry;
@@ -118,21 +121,22 @@ function scan(who, includeArchive = true) {
         const sig = bundle ? fs.statSync(cardFile, { bigint: true }) : entStat;
         const mtimeNs = sig.mtimeNs.toString(), size = Number(sig.size);
         seen.add(name);
-        if (hit && hit.cardFile === cardFile && hit.mtimeNs === mtimeNs && hit.size === size) { jobs.push({ ...hit.job, archived, cardFile }); continue; }
+        if (hit && hit.cardFile === cardFile && hit.mtimeNs === mtimeNs && hit.size === size) { jobs.push({ ...hit.job, archived: archived || !!hit.job.archived, cardFile }); continue; }
         // Новая или изменившаяся карточка — полные проверки и чтение.
         if (!bundle && fs.existsSync(path.join(dir, name.slice(0, -5), 'card.json'))) continue;
         if (!isInsideReal(cardFile, dir)) throw Error('Карточка вне хранилища.');
         const job = read(cardFile);
         cache.set(name, { mtimeNs, size, job, cardFile });
         dirty = true;
-        jobs.push({ ...job, archived, cardFile });
+        jobs.push({ ...job, archived: archived || !!job.archived, cardFile });
       } catch (e) {
         // Карточка могла исчезнуть после перечисления; это не сбой её чтения.
         if (e.code !== 'ENOENT') errors.push(entry + ': ' + e.message);
       }
     }
     for (const n of cache.keys()) if (!seen.has(n)) { cache.delete(n); dirty = true; }
-    if (dirty) saveDiskIndex(dir, cache, keepWrites);
+    if (dirty) pendingIndexes.add(dir);
+    if (persist && pendingIndexes.has(dir)) saveDiskIndex(dir, cache, keepWrites);
     return { archived, jobs, errors };
   });
 }
@@ -154,6 +158,9 @@ function review(who, id, base, candidate, decision = 'ПРИНЯТО', requestMa
   const j = snapshot ? snapshot.get(who, id) : listed.jobs.find((j) => j.id === id);
   if (!j || j.status !== 'done' || j.archived)
     throw Error('Нужно завершённое задание ревью из действующего хранилища.');
+  // Не засчитывать принятие чужой семьёй. Отказ по-прежнему должен остановить приёмку.
+  if (decision === 'ПРИНЯТО' && require('./provenance').reviewerInfo(j, who).mismatch)
+    throw Error('Семья ответившей модели расходится с запросом. Голос требует выяснения маршрута.');
   if (require('./members').adapterOf(who) === 'kimi-cli') require('./kimi-review').evidence(j);
   if (j.parentJob) throw Error('Подпоручение из поручения голосом не засчитывается: ревью выдаёт дирижёр из чата.');
   if ((who === 'codex' || require('./members').adapterOf(who) === 'codex-cli') && (j.write || j.previous) && (!workReview || j.role !== 'совет'))
@@ -163,8 +170,8 @@ function review(who, id, base, candidate, decision = 'ПРИНЯТО', requestMa
       throw Error('Голос DeepSeek должен быть новым сеансом проверки только для чтения.');
     if (j.profile !== 'most-review')
       throw Error('Голос DeepSeek засчитывается только из профиля most-review.');
-    if (!j.modelConfirmed || require('./model-family').family(j.reportedModel) !== 'deepseek')
-      throw Error('Голос DeepSeek не засчитан: фактическая модель сеанса не подтверждена.');
+    if (!require('./dsh-profiles').reviewRoute(j))
+      throw Error('Голос DeepSeek не засчитан: модель маршрута сеанса не подтверждена.');
     if (!require('./dsh-probe').ok())
       throw Error('Голос DeepSeek не засчитывается: нет успешной пробы отказа записи установленной версии dsh.');
     if (!j.dshVersion || j.dshVersion !== require('./dsh-probe').version())
@@ -234,4 +241,4 @@ function source(who, id, snapshot) {
     throw Error(id + ': хеш результата текста не совпадает.');
   return text;
 }
-module.exports = { scan, listing, list, review, roots, resultPath, source, trimForIndex };
+module.exports = { bundleOnly, scan, listing, list, review, roots, resultPath, source, trimForIndex };

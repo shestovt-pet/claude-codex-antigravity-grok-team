@@ -80,7 +80,7 @@ const tests = [
     const admFiles = () => fs.existsSync(admDir) ? fs.readdirSync(admDir) : [];
     const jobDirs = () => fs.existsSync(jobsDir) ? fs.readdirSync(jobsDir).length : 0;
     const diff = 'diff --git a/data.txt b/data.txt\n-base\n+candidate';
-    const call = args => c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, role: 'проверка', text: diff, ...args } });
+    const call = args => c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, role: 'проверка', text: diff, ...args } });
 
     // 1) Первый запрос с request_id: карточка создана, admission закоммичена.
     const before1 = new Set(h.cards(f).map(j => j.id));
@@ -184,12 +184,12 @@ const tests = [
     const folder = path.join(f.root, 'cont-parallel'); fs.mkdirSync(folder, { recursive: true }); fs.writeFileSync(path.join(folder, 'data.txt'), 'x');
     // Исходный писатель → needs_decision + sessionId.
     const b0 = new Set(h.cards(f).map(j => j.id));
-    const r0 = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write-quota', role: 'текст', write: true } });
+    const r0 = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write-fail', role: 'текст', write: true } });
     assert(!r0.isError, h.text(r0));
     const prior = await h.wait(f, h.cards(f).find(j => !b0.has(j.id)).id);
     assert.equal(prior.status, 'needs_decision', JSON.stringify(prior)); assert.equal(prior.sessionId, 'session_fixture');
     // Два параллельных продолжения (FAKE:wait — держатся running), сериализуются общим kimi_queue/all + reservation.
-    const mk = () => c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:wait', role: 'текст', write: true, continue_id: prior.id } }).then(v => ({ v }), e => ({ e }));
+    const mk = () => c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:wait', role: 'текст', write: true, continue_id: prior.id } }).then(v => ({ v }), e => ({ e }));
     const res = await Promise.all([mk(), mk()]);
     const ok = res.filter(x => x.v && !x.v.isError), busy = res.filter(x => x.v && x.v.isError);
     assert.equal(ok.length, 1, 'ровно одно продолжение принято: ' + JSON.stringify(res.map(x => x.v && h.text(x.v))));
@@ -216,12 +216,12 @@ const tests = [
     f.roles({ writer: true });
     const folder = path.join(f.root, 'cont-done'); fs.mkdirSync(folder, { recursive: true }); fs.writeFileSync(path.join(folder, 'data.txt'), 'x');
     const b0 = new Set(h.cards(f).map(j => j.id));
-    const r0 = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true } });
+    const r0 = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true } });
     assert(!r0.isError, h.text(r0));
     const prior = await h.wait(f, h.cards(f).find(j => !b0.has(j.id)).id);
     assert.equal(prior.status, 'done', JSON.stringify(prior)); assert.equal(prior.sessionId, 'session_fixture');
     // Продолжение done с явным request_id.
-    const r1 = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, request_id: 'cont-req-1' } });
+    const r1 = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, request_id: 'cont-req-1' } });
     assert(!r1.isError, h.text(r1));
     const cont = h.cards(f).find(j => j.previous === prior.id); assert(cont, 'карточка-продолжение создана'); await h.wait(f, cont.id);
     // Исходная done помечена continuedBy и остаётся done (не терминально-негативна, частичного результата нет).
@@ -229,12 +229,12 @@ const tests = [
     assert.equal(priorAfter.continuedBy, cont.id, 'вершина передана'); assert.equal(priorAfter.status, 'done', 'done остаётся done');
     // Повтор ТОГО ЖЕ request_id — прежний jobId продолжения, без новой карточки и без «уже продолжено» (идемпотентность).
     const cntBefore = h.cards(f).length;
-    const r1b = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, request_id: 'cont-req-1' } });
+    const r1b = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, request_id: 'cont-req-1' } });
     assert(!r1b.isError, 'повтор продолжения не ошибка: ' + h.text(r1b));
     assert.match(h.text(r1b), new RegExp(cont.id.slice(0, 8)), 'повтор вернул прежний jobId продолжения');
     assert.equal(h.cards(f).length, cntBefore, 'повтор не создаёт новую карточку');
     // Другой request_id, продолжающий уже продолженную done — отказ «уже продолжено», без следов на диске.
-    const r2 = await c.callTool({ name: 'kimi_send', arguments: { folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, request_id: 'cont-req-2' } });
+    const r2 = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder, task: 'FAKE:write', role: 'текст', write: true, continue_id: prior.id, request_id: 'cont-req-2' } });
     assert(r2.isError && /уже продолжено/.test(h.text(r2)), 'повторное продолжение завершённой карточки запрещено: ' + h.text(r2));
     assert.equal(h.cards(f).length, cntBefore, 'отказ продолжения не оставляет карточку');
     await c.close(); c = null;

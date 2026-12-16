@@ -6,7 +6,12 @@ const path = require("path");
 const { spawn } = require("child_process");
 
 const argv = process.argv.slice(2);
-if (argv[0] === "models") { process.stdout.write("Available models:\ngemini-test-high  Gemini Test (High)\nclaude-test  Claude Test\n"); process.exit(0); }
+if (argv[0] === "models") {
+  process.stdout.write("Available models:\ngemini-test-high  Gemini Test (High)\nclaude-test  Claude Test\ngemini-4-neon-high  Gemini 4 Neon High\n");
+  if (process.env.FAKE_AGY_EXTRA_MODELS === "1")
+    process.stdout.write("gemini-4-neon-low  Gemini 4 Neon Low\ngemini-4-neon-medium  Gemini 4 Neon Medium\ngemini-4-hydrogen-low  Gemini 4 Hydrogen Low\n");
+  process.exit(0);
+}
 if (argv[0] === "--version") { process.stdout.write("fake-agy 9.9.9\n"); process.exit(0); }
 
 function arg(name) { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : null; }

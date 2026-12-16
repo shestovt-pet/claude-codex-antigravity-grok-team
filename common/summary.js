@@ -56,6 +56,63 @@ function loadLine(state, jobs) {
     return m.title + ' — ' + rows.length + ' поручений' + (m.adapter === 'agy-cli' ? ', ' + (rows.reduce((n, j) => n + (Number(j.usage?.total_tokens) || 0), 0) / 1e6).toFixed(2) + ' млн токенов' : '');
   }).join('; ') + '.' + (fresh && c.reread > 50000000 ? '\nClaude перегружен: отдавайте чтение и ревью помощникам' : '');
 }
+function modelDifferences(who, jobs, compact = false) {
+  const { difference } = require('./provenance');
+  const rows = jobs.filter(j => !j.archived && difference(j))
+    .sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt));
+  if (!rows.length) return [];
+  return (compact ? rows.slice(0, 1) : rows).map(j => who + ' ' + j.id.slice(0, 8) + ' · ' + difference(j) +
+    (compact && rows.length > 1 ? ' · ещё ' + (rows.length - 1) + ' (full=true)' : ''));
+}
+function routineLines(jobs, now = Date.now(), { compact = false } = {}) {
+  const day = 86400000;
+  const windows = [1, 7].map(days => ({ days, qwen: 0, named: new Map(), auto: 0, input: 0, output: 0, unknown: 0 }));
+  const routes = new Map(), seen = new Set();
+  for (const [member, cards] of Object.entries(jobs)) for (const card of cards ?? []) {
+    const key = member + '/' + card.id;
+    const time = Date.parse(member === 'qwen' ? card.finishedAt || card.finalizedAt || card.startedAt :
+      card.startedAt || card.createdAt || card.created_at);
+    if (!(time > now - 7 * day && time <= now) || seen.has(key)) continue;
+    if (member === 'qwen' && !['done', 'applied'].includes(card.status)) continue;
+    seen.add(key);
+    let taskClass = card.taskClass, selection = card.routeSelection;
+    if ((!taskClass || !selection) && card.routeId) {
+      if (!routes.has(card.routeId)) {
+        let route;
+        try { route = require('./reroute').routeFor(card.routeId); } catch {}
+        routes.set(card.routeId, route);
+      }
+      const route = routes.get(card.routeId);
+      if (route?.attempts.some(a => a.jobId === card.id && a.member === member)) {
+        taskClass ||= route.class;
+        selection ||= route.preferred === member ? 'named' : 'auto';
+      }
+    }
+    if (!['simple', 'read'].includes(taskClass)) continue;
+    if (member !== 'qwen' && !['named', 'auto'].includes(selection)) continue;
+    for (const row of windows) {
+      if (!(time > now - row.days * day)) continue;
+      if (member === 'qwen') { row.qwen++; continue; }
+      if (selection === 'auto') row.auto++;
+      else row.named.set(member, (row.named.get(member) || 0) + 1);
+      const { tokens_in: input, tokens_out: output } = card.tokens || require('./usage').genericTokens(card.usage) || {};
+      if (Number.isFinite(input)) row.input += input;
+      if (Number.isFinite(output)) row.output += output;
+      if (!Number.isFinite(input) || !Number.isFinite(output)) row.unknown++;
+    }
+  }
+  if (compact) {
+    const [today, week] = windows, count = key => today[key] + '/' + week[key];
+    const named = [...week.named.keys()].sort().map(member => member + ' ' + (today.named.get(member) || 0) + '/' + week.named.get(member));
+    return ['Рутина за сутки / 7 суток · Qwen ' + count('qwen') + ' · по названию: ' + (named.join(', ') || '0/0') +
+      ' · авто ' + count('auto') + ' · облачные токены вх/вых ' + today.input + '/' + today.output + ' и ' + week.input + '/' + week.output +
+      ' · токены неизвестны: ' + count('unknown')];
+  }
+  return windows.map(row => 'Рутина за ' + (row.days === 1 ? 'сутки' : '7 суток') + ' · Qwen выполнила ' + row.qwen +
+    ' · в облако по названию: ' + ([...row.named].sort().map(([member, count]) => member + ' ' + count).join(', ') || '0') +
+    ' · автовыбор: ' + row.auto + ' · облачные токены вход/выход: ' + row.input + '/' + row.output +
+    ' · токены неизвестны: ' + row.unknown);
+}
 function settings({ row = false } = {}) {
   const d = require('./deploy'), cc = require('./client-configs'), entries = [];
   for (const file of d.configPaths()) {
@@ -118,6 +175,7 @@ async function compact(team, quota, snapshot = require('./job-snapshot').create(
   await section(() => require('./release-drift').lines(team.root, require('./paths').stateDir).forEach(line => add(line)));
   for (const who of require('./members').scanIds) await section(async () => {
     const result = stores.list(who, true, snapshot); jobs[who] = result.jobs;
+    for (const note of modelDifferences(who, result.jobs, true)) add(note);
     result.errors.forEach(e => add('Ошибка чтения: ' + e));
     // team-v61 (п.3): «ближайшее продолжение» честно только там, где очередь действительно возобновляет поручение
     // (Codex/Antigravity). Kimi не автопродолжает — его исчерпание показывает отдельная строка «Kimi: лимит исчерпан» ниже,
@@ -169,6 +227,7 @@ async function compact(team, quota, snapshot = require('./job-snapshot').create(
   });
   const [load, ...advice] = loadLine(team.state, jobs).split('\n');
   add(load, 1); advice.forEach(line => add(line));
+  await section(() => routineLines(jobs, Date.now(), { compact: true }).forEach(line => add(line)));
   add('Рутина за сутки (этап «рутина»): ' + require('./members').helpers.map(who => who + ' — ' +
     (jobs[who] || []).filter(j => Date.parse(j.startedAt) > Date.now() - 86400000 && /^рутина(?:$|\s*[:—-])/i.test(j.stage || '')).length).join('; '), 0);
   await section(() => {
@@ -235,4 +294,4 @@ async function compact(team, quota, snapshot = require('./job-snapshot').create(
   });
   return fit(rows, options.budget);
 }
-module.exports = { fit, changeTitle, localTime, compact, title, label, workTitle, workLabelLine, loadLine, settings, grokText, mergedLine };
+module.exports = { modelDifferences, fit, changeTitle, localTime, compact, title, label, workTitle, workLabelLine, loadLine, routineLines, settings, grokText, mergedLine };

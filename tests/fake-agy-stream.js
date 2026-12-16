@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('fs'), assert = require('assert');
 const args = process.argv.slice(2);
-if (args[0] === 'models') { console.log(process.env.FAKE_AGY_MODELS || 'test-model  Test'); process.exit(0); }
+if (args[0] === 'models') { console.log(process.env.FAKE_AGY_MODELS || 'test-model  Test\ngemini-4-neon-high  Gemini 4 Neon High'); process.exit(0); }
 if (args[0] === '--version') { console.log('test-agy-stream'); process.exit(0); }
 let input = '';
 process.stdin.setEncoding('utf8');

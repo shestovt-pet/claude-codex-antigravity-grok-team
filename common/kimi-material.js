@@ -167,7 +167,11 @@ function verify(prepared, bundle) {
 function prepareWrite(job, bundle, profile, mcp) {
   const covered = roots(job), loc = locations(job, covered), held = [];
   try {
-    for (const root of covered) { const l = require('./write-lock').acquire(root, { jobId: job.id, writer: true }); if (!l.ok) throw Error('Целевая папка занята писателем или остановка прежнего дерева не подтверждена.'); held.push(l); }
+    for (const root of covered) {
+      const lock = require('./write-lock').acquire(root, { jobId: job.id, writer: true, routeId: job.routeId });
+      if (!lock.ok) throw Error('Целевая папка занята писателем или остановка прежнего дерева не подтверждена.');
+      held.push(lock);
+    }
     const before = covered.map(root => ({ snapshot: snapshot(root), git: git(root) }));
     fs.mkdirSync(loc.executionFolder, { recursive: true }); fs.mkdirSync(loc.tempFolder, { recursive: true });
     // cache-622 (М1): постоянная шапка → материал → вложения → задача → меняющееся (целевые пути).

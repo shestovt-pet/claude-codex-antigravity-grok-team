@@ -6,7 +6,7 @@ const access = require('./access'), locks = require('./locks'), members = requir
 const admission = require('./job-admission'), chain = require('./job-chain'), deadlines = require('./chain-deadline');
 const attachments = require('./attachments'), prompt = require('./prompt-order'), models = require('./model-choice');
 const restartHold = require('./restart-hold'), store = require('./team-store');
-const { readCard, guarded } = require('./cards'), { atomic } = require('./team-git');
+const { readCard, readJobCard, guarded } = require('./cards'), { atomic } = require('./team-git');
 const { cancelWaiting, jobLock, writeCard } = require('./job-cancel'), scratch = require('./scratch-folder');
 const { format } = require('./format');
 const { sha256 } = require('./result-receipt');
@@ -22,6 +22,22 @@ const dir = path.join(stateDir, members.adapters[ADAPTER].jobs);
 const live = card => ['running', 'cancelling'].includes(card.status);
 const pending = card => card.status === 'queued' || live(card);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function autoRefusal(cards) {
+  if (cards.some(pending)) return 'Qwen занят';
+  const file = members.receiver(NAME)?.adapter_params?.server_info_file || DEFAULT_SERVER_INFO;
+  try {
+    const info = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    if (typeof info?.mode === 'string' && info.mode.trim().toUpperCase() === 'CPU') {
+      if (Number.isInteger(info.pid) && info.pid > 0) {
+        try { process.kill(info.pid, 0); }
+        catch (e) { if (e.code === 'ESRCH') return null; }
+      }
+      return 'Qwen работает на процессоре';
+    }
+  } catch (e) { if (e.code !== 'ENOENT' && !(e instanceof SyntaxError)) throw e; }
+  return null;
+}
 
 function config() {
   const params = members.receiver(NAME, members.all())?.adapter_params || {};
@@ -75,7 +91,7 @@ async function ensureModel(params, signal) {
     return stdout.trim().split(/\r?\n/, 1)[0].trim();
   } catch (e) {
     signal.throwIfAborted();
-    throw Error('локальная модель не поднялась: ' + e.message.slice(0, ENSURE_OUTPUT_LIMIT));
+    throw Object.assign(Error('локальная модель не поднялась: ' + e.message.slice(0, ENSURE_OUTPUT_LIMIT)), { routeKind: 'qwen_down' });
   }
 }
 
@@ -104,7 +120,7 @@ async function serverJson(url, signal, body) {
   return response.json();
 }
 
-async function checkWindow(url, content, signal, params, timeout, trace) {
+async function checkWindow(url, content, signal, params, timeout, trace, requireFit) {
   const base = new URL(url);
   base.pathname = base.pathname.replace(/\/+$/, '').replace(/\/v1$/, '') + '/';
   const endpoint = name => new URL(name, base);
@@ -137,8 +153,13 @@ async function checkWindow(url, content, signal, params, timeout, trace) {
     warnings.push('не удалось сосчитать токены Qwen через /tokenize (' + e.message + ')');
   }
   if (warnings.length) trace.windowWarning = 'Предупреждение: ' + warnings.join('. ') + '.';
-  if (validWindow(window) && tokens !== undefined && tokens + (params.reserve_tokens ?? DEFAULT_RESERVE_TOKENS) > window)
-    throw Error('материал ' + tokens + ' токенов больше окна ' + window + ': разделить на части или отдать Kimi');
+  if (requireFit && (!validWindow(window) || tokens === undefined))
+    throw Object.assign(Error('Не удалось подтвердить, что материал помещается в окно Qwen.'), { routeKind: 'qwen_window' });
+  if (validWindow(window) && tokens !== undefined && tokens + (params.reserve_tokens ?? DEFAULT_RESERVE_TOKENS) > window) {
+    const reader = require('./reroute').nextReader();
+    throw Object.assign(Error('материал ' + tokens + ' токенов больше окна ' + window +
+      ': разделите на части' + (reader ? ' или передайте ' + reader : '')), { routeKind: 'qwen_window' });
+  }
 }
 
 function measure(data, message, trace) {
@@ -176,7 +197,7 @@ async function complete(job, signal, check, trace) {
   const activityFile = params.activity_file ?? DEFAULT_ACTIVITY;
   markActivity(activityFile, trace);
   try {
-    await checkWindow(url, content, signal, params, timeout, trace);
+    await checkWindow(url, content, signal, params, timeout, trace, job.routeReplacement);
     check();
     signal.throwIfAborted();
   } finally { markActivity(activityFile, trace); }
@@ -197,11 +218,15 @@ async function complete(job, signal, check, trace) {
       });
     } catch (e) {
       if (requestSignal.aborted) throw e;
-      throw Error(url.host + ' не отвечает: llama-server не запущен?');
+      throw Object.assign(Error(url.host + ' не отвечает: llama-server не запущен?'), { routeKind: 'qwen_down' });
     }
     if (!response.ok) {
-      await response.body?.cancel();
-      throw Error('llama-server вернул HTTP ' + response.status + '.');
+      const details = await response.json().catch(() => null);
+      const error = Error('llama-server вернул HTTP ' + response.status + '.');
+      error.routeFailure = require('./route-failure').provider({
+        statusCode: response.status, code: details?.error?.code, message: details?.error?.message,
+      });
+      throw error;
     }
     let data;
     try { data = await response.json(); }
@@ -218,6 +243,7 @@ async function complete(job, signal, check, trace) {
       catch { throw Error('ответ не по схеме: не удалось разобрать JSON.'); }
     }
     if (typeof text !== 'string' || !text.trim()) throw Error('llama-server вернул пустой ответ.');
+    trace.responseModel = data.model;
     return text;
   } catch (e) {
     if (timer.aborted && !signal.aborted) throw Error('Истёк таймаут ответа llama-server (' + timeout + ' мс).');
@@ -229,12 +255,12 @@ function cardFile(id) {
   if (!/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw Error('Некорректный номер поручения.');
   return path.join(dir, id, 'card.json');
 }
-function load(id) {
-  const card = readCard(cardFile(id));
+function load(id, retryMissingBundle = false) {
+  const card = (retryMissingBundle ? readJobCard : readCard)(cardFile(id));
   if (card.resultFile) card.resultFile = store.resultPath(card, dir);
   return card;
 }
-function save(card) { writeCard(cardFile(card.id), card); }
+function save(card) { require('./reroute').tag(card); writeCard(cardFile(card.id), card); }
 function list() {
   return members.receiver(NAME, members.all()) ? store.list(NAME, false).jobs : [];
 }
@@ -372,10 +398,10 @@ async function send(a) {
 
 async function result(a) {
   const end = Date.now() + a.wait_sec * 1000;
-  let card = await normalize(load(a.id));
+  let card = await normalize(load(a.id, true));
   while (pending(card) && Date.now() < end) {
     await sleep(100);
-    card = await normalize(load(a.id));
+    card = await normalize(load(a.id, true));
   }
   const response = view(card, a.from_char);
   await require('./result-receipt').record({ mutate, id: a.id, snapshot: card, fromChar: a.from_char });
@@ -385,8 +411,8 @@ async function result(a) {
 function status() {
   const { url, model } = config();
   const rows = list().filter(j => pending(j) || j.stopUnconfirmed)
-    .map(j => j.id + ' · ' + j.status + '\n' + modelLine(j.model, reasoningEffort(j.level)));
-  return reply({ status: 'done' }, ['Qwen · ' + url.origin + url.pathname + ' · ' + model + ' (requested_only)',
+    .map(j => [j.id + ' · ' + j.status, modelLine(j.model, reasoningEffort(j.level)), require('./provenance').difference(j)].filter(Boolean).join('\n'));
+  return reply({ status: 'done' }, ['Qwen · ' + url.origin + url.pathname + ' · ' + model + ' (настройка)',
     modelLine(model, reasoningEffort()), ...rows].join('\n'));
 }
 
@@ -424,11 +450,15 @@ function worker(restartServer) {
           card.stopReason ||= closing ? 'Сервер Qwen завершает работу.' : 'Срок поручения или работа родителя закончились.';
           confirmCancellation(card, trace.stopBasis || 'запрос ещё не был отправлен');
         } else if (error) {
+          const failure = require('./route-failure');
+          failure.record(card, error.routeFailure || (error.routeKind &&
+            failure.make(error.routeKind, error.routeKind === 'qwen_window' ? error.message : undefined)));
           finish(card, 'failed', error.message);
         } else {
           const file = store.resultPath(card, dir);
           try { atomic(file, text); }
           catch (e) { finish(card, 'failed', 'Не удалось сохранить ответ Qwen (' + (e.code || 'ошибка записи') + ').'); return; }
+          require('./provenance').report(card, NAME, trace.responseModel, 'chat.completion.model');
           card.resultFile = file;
           card.resultSha256 = sha256(text);
           finish(card, 'done');
@@ -507,4 +537,4 @@ function worker(restartServer) {
   };
 }
 
-module.exports = { refusal, send, result, status, worker, reply };
+module.exports = { refusal, autoRefusal, send, result, status, worker, reply };

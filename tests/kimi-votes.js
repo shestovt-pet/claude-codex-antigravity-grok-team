@@ -8,7 +8,7 @@ function evidence(task = '#12345678 base ' + 'a'.repeat(40) + ' candidate ' + 'b
   // team-v56 А1: профиль проверки, политика MCP none и ноль исходящих — часть доказательства независимого ревью.
   const reviewProfile = launch.profile({ role: 'проверка', write: false, fullAccess: false });
   const j = { id, folder: f.folder, task, model: launch.DEFAULT, requestedModel: launch.DEFAULT, launchModel: launch.DEFAULT, modelArgumentConfirmed: true, modelConfirmed: false, reportedModel: null,
-    write: false, fullAccess: false, previous: null, role: 'проверка', status: 'done', exitCode: 0, stopConfirmed: { basis: 'test' }, executionIsolation: 'none', kimiVersion: '2.5.3',
+    write: false, fullAccess: false, previous: null, role: 'проверка', status: 'done', exitCode: 0, stopConfirmed: { basis: 'test' }, executionIsolation: 'none', kimiVersion: '2.7.2',
     profileKind: 'review', profileSha256: reviewProfile.sha256, mcpPolicy: 'none', outgoingCount: 0, outgoingVerified: true,
     startedAt: new Date(Date.now() + seq * 1000).toISOString(), finishedAt: new Date(Date.now() + seq * 1000 + 1).toISOString(), ...review.eligibility(), ...fields };
   const p = material.prepare(j, bundle); Object.assign(j, p.fields); j.readOnlyCheck = { ...j.readOnlyCheck, ...material.verify(p, bundle) }; p.held.forEach(l => l.release());
@@ -16,7 +16,7 @@ function evidence(task = '#12345678 base ' + 'a'.repeat(40) + ' candidate ' + 'b
   // team-v56 А1 (ревью Kimi №4/Codex №6): evidence() проверяет ФАКТИЧЕСКИЙ поток stream.ndjson (только read-инструменты,
   // полный финальный ответ). Пишем настоящий образец формата Kimi: версия, tool_calls=Read, результат tool, финальный ответ.
   fs.writeFileSync(path.join(bundle, 'stream.ndjson'),
-    '{"role":"meta","type":"system.version","version":"2.5.3"}\n' +
+    '{"role":"meta","type":"system.version","version":"2.7.2"}\n' +
     '{"role":"assistant","tool_calls":[{"type":"function","id":"t1","function":{"name":"Read"}}]}\n' +
     '{"role":"tool","tool_call_id":"t1","content":"материал"}\n' +
     JSON.stringify({ role: 'assistant', content: answer }) + '\n');
@@ -84,13 +84,13 @@ h.run([
     // 1) Фактический вызов инструмента вне чтения в потоке (запись/Bash/Agent/MCP-делегация) — голос отвергается, даже
     // если поля карточки (mcpPolicy/outgoingCount) «чистые». Проверяется именно поток, не доверенное поле.
     for (const tool of ['Write', 'Edit', 'Bash', 'Agent', 'mcp__codex__codex_send']) {
-      fs.writeFileSync(sf, '{"role":"meta","type":"system.version","version":"2.5.3"}\n' +
+      fs.writeFileSync(sf, '{"role":"meta","type":"system.version","version":"2.7.2"}\n' +
         JSON.stringify({ role: 'assistant', tool_calls: [{ type: 'function', function: { name: tool } }] }) + '\n' +
         '{"role":"assistant","content":"ПРИНЯТО"}\n');
       assert.throws(() => review.evidence(j), /вне чтения/, tool);
     }
     // 2) Неполный/повреждённый/пустой поток — не голос.
-    fs.writeFileSync(sf, '{"role":"meta","type":"system.version","version":"2.5.3"}\n{bad\n'); assert.throws(() => review.evidence(j), /поток Kimi/);
+    fs.writeFileSync(sf, '{"role":"meta","type":"system.version","version":"2.7.2"}\n{bad\n'); assert.throws(() => review.evidence(j), /поток Kimi/);
     fs.writeFileSync(sf, ''); assert.throws(() => review.evidence(j), /нет сохранённого потока/);
     fs.writeFileSync(sf, good); assert.equal(review.evidence(j), j, 'восстановленный поток снова голосует');
     // 3) Ошибка обхода дочерних карточек (outgoingVerified!==true) НЕ трактуется как ноль исходящих — голос отвергается;

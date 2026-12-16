@@ -79,10 +79,10 @@ console.log(JSON.stringify({ type: 'final', text: 'ОК ' + profile + ' ' + proc
       const strong = await c.callTool({ name: 'deepseek_send', arguments: { folder, task: 'Ответь ровно: ОК', role: 'проверка', level: 'strong' } });
       const strongText = strong.content.map(x => x.text || '').join('\n');
       assert(!strong.isError, strongText);
-      assert.match(strongText, /модель и уровень: deepseek-v4-pro/);
+      assert.match(strongText, /модель и уровень: deepseek-flash/);
       const strongId = fs.readdirSync(jobs).find(n => /^[0-9a-f-]{36}\.json$/.test(n) && n !== id + '.json').slice(0, -5);
       const strongReply = await c.callTool({ name: 'deepseek_result', arguments: { id: strongId, wait_sec: 5 } });
-      assert.match(strongReply.content.map(x => x.text || '').join('\n'), /ОК most-review deepseek-v4-pro/, 'сильная модель в том же профиле проверки');
+      assert.match(strongReply.content.map(x => x.text || '').join('\n'), /ОК most-review deepseek-flash/, 'уровень strong выбирает Flash в профиле проверки');
       const legacy = { ...card, model: 'deepseek-v4-flash' };
       delete legacy.launchModel;
       f.json(path.join(jobs, id + '.json'), legacy);
@@ -100,7 +100,8 @@ console.log(JSON.stringify({ type: 'final', text: 'ОК ' + profile + ' ' + proc
       }
       await runReview({ role: 'проверка' }, 'deepseek-flash', 'most-review');
       await runReview({ continue_id: id }, 'deepseek-v4-flash', 'most-read');
-      await runReview({ continue_id: id, level: 'strong' }, 'deepseek-v4-pro', 'most-read');
+      await runReview({ continue_id: id, level: 'strong' }, 'deepseek-flash', 'most-read');
+      await runReview({ continue_id: id, level: 'strong', model: 'deepseek-v4-pro' }, 'deepseek-v4-pro', 'most-read');
       // Гость-чат без доказательства (Codex) не проходит fallback.guard (подпись места — всегда); серверный бан записи — Г4c-2, проверяется юнитом.
       const gTransport = new StdioClientTransport({ command: process.execPath, args: [path.join(ROOT, 'servers/deepseek/index.js')], stderr: 'pipe',
         env: { ...process.env, MOST_CLIENT: 'codex', MOST_REPO_ROOT: runDir, MOST_STATE_DIR: state, MOST_DEEPSEEK_JOBS_DIR: path.join(state, 'deepseek-jobs'), MOST_DSH_NO_PROFILES: '1', MOST_PROBE_ONLY: '1' } });
@@ -114,7 +115,7 @@ console.log(JSON.stringify({ type: 'final', text: 'ОК ' + profile + ' ' + proc
   }],
   ['team-v48e Г4c: deepseek fullAccessAllowed и бан записи гостю сняты безусловно (тумблер MOST_GUEST_STRICT удалён)', async () => {
     const ROOT = path.resolve(__dirname, '..'), Module = require('module'), file = path.join(ROOT, 'servers/deepseek/index.js');
-    const src = fs.readFileSync(file, 'utf8'), end = src.indexOf('\n(async () => {');
+    const src = fs.readFileSync(file, 'utf8'), end = src.indexOf('\nasync function start() {');
     assert(end > 0);
     const m = new Module(file, module); m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
     m._compile(src.slice(0, end) + '\nmodule.exports = { fullAccessAllowed };', file);

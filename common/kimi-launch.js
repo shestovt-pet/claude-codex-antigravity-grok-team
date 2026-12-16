@@ -46,7 +46,7 @@ function profile(job, mcpTools = []) {
     PROFILE_TITLES[spec.kind] + '. Разрешены только перечисленные инструменты.',
     spec.tools.includes('Bash') ? 'Bash — только для названных в поручении программ; это разрешение, не ОС-песочница.'
       : 'Bash, запуск программ, Agent, навигация браузера, Skills недоступны.',
-    hasMcp ? 'Исходящие поручения — только через перечисленные инструменты моста (MCP проекта); цикл и возврат к предку запрещены.'
+    hasMcp ? 'Для исходящих поручений загрузи нужные схемы через select_tools, передав names с точными именами MCP из объявления. Используй только перечисленные инструменты моста. Цикл и возврат к предку запрещены.'
       : 'MCP недоступен.', ''].join('\n');
   return { ...spec, tools, text, sha256: sha(text) };
 }
@@ -82,14 +82,6 @@ function args({ model: alias, jobId, inputFile, profileFile, sessionId } = {}) {
   // cache-622 (М1): имя файла (в нём номер поручения) — в конце сообщения, постоянная часть — в начале.
   out.push('-p', 'Прочитай файл поручения в текущей папке и выполни поручение. Ответ дай по-русски. Файл: ' + name);
   return out;
-}
-// team-v56 Л1 (ревью Kimi круг 4): хеш реализации исходящих Kimi. Любая правка кода запуска/материала/ревью/MCP/миграции
-// инвалидирует старый артефакт приёмки. Детерминированно и без зависимости от концов строк (CRLF→LF). Используется и
-// привязкой приёмки (members-kimi.acceptanceBinding), и самим сервером при запуске (запись implHash в карточку поручения).
-const IMPL_FILES = Object.freeze(['servers/kimi/index.js', 'common/kimi-launch.js', 'common/kimi-material.js', 'common/kimi-review.js', 'common/kimi-mcp.js', 'common/kimi-quota.js', 'common/members-kimi.js', 'common/result-receipt.js']);
-function implementationHash() {
-  const root = path.resolve(__dirname, '..');
-  return sha(IMPL_FILES.map(rel => rel + '\0' + sha(fs.readFileSync(path.join(root, rel), 'utf8').replace(/\r\n/g, '\n'))).join('\n'));
 }
 function parser() {
   const decoder = new StringDecoder('utf8'); let buffer = '', last = null, version = null, session = null, bad = false, count = 0;
@@ -131,11 +123,62 @@ function parser() {
 const READ_TOOLS = Object.freeze(['Read', 'Grep', 'Glob']);
 function analyze(data, { code = 0, stderr = '' } = {}) { const p = parser(); p.push(data); return p.finish(code, stderr); }
 // Запись совместимости создаётся при живой приёмке; она не является доказательством запрета записи.
+function matchesProbe(p, cli) {
+  return !!cli && p?.status === 'passed' && p.policy === POLICY && p.sha256 === cli.sha256 && p.path === cli.path &&
+    typeof p.version === 'string' && !!p.version && p.delivery === true && p.parsing === true && p.detection === true && p.mcp === true;
+}
 function compatibility(file = binary(), state = require('./paths').stateDir) {
   try {
     const cli = identity(file), p = JSON.parse(fs.readFileSync(path.join(state, 'kimi-compatibility.json'), 'utf8'));
-    return p.status === 'passed' && p.policy === POLICY && p.sha256 === cli.sha256 && p.path === cli.path && typeof p.version === 'string' && p.version && p.delivery === true && p.parsing === true && p.detection === true ? p : null;
+    return matchesProbe(p, cli) ? p : null;
   } catch { return null; }
+}
+// Кэш только для отображения. Для допуска поручения identity по-прежнему проверяет файл заново.
+const versions = new Map();
+let statusBinary, lastStatusHash;
+async function statusIdentity(file) {
+  const stat = await fs.promises.stat(file);
+  const key = [file, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('|');
+  if (statusBinary?.key !== key) {
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+    statusBinary = { key, path: file, sha256: hash.digest('hex') };
+  }
+  return statusBinary;
+}
+async function versionStatus(file, state = require('./paths').stateDir, prefixArgs = [], jobs = [], clientName) {
+  let saved, cli;
+  try { saved = JSON.parse(await fs.promises.readFile(path.join(state, 'kimi-compatibility.json'), 'utf8')); } catch {}
+  try { if (file) cli = await statusIdentity(file); } catch {}
+  const previous = jobs.filter(j => j.cli?.sha256 && typeof j.kimiVersion === 'string' && j.kimiVersion)
+    .sort((a, b) => Date.parse(b.finishedAt || b.startedAt) - Date.parse(a.finishedAt || a.startedAt));
+  const hash = cli?.sha256, last = previous.find(j => j.cli.sha256 === hash);
+  const known = last?.kimiVersion || (hash && saved?.sha256 === hash && saved.version);
+  const baseline = saved?.sha256 || previous[0]?.cli.sha256 || lastStatusHash;
+  const replaced = hash && baseline && hash !== baseline;
+  const technical = !clientName || clientName === 'most_probe' || process.env.MOST_PROBE_ONLY === '1' || !!process.env.MOST_PROBE_GUEST;
+  if (!technical && hash && !replaced) lastStatusHash = hash;
+  if (known) versions.set(hash, known);
+  if (!technical && replaced && !versions.has(hash)) {
+    // Только смена бинарника без карточки текущей версии. Одновременные запросы ждут одну пробу.
+    versions.set(hash, new Promise(resolve => {
+      require('child_process').execFile(file, [...prefixArgs, '--version'], { cwd: state, env: cliEnv({ tempFolder: require('os').tmpdir() }),
+        encoding: 'utf8', windowsHide: true, timeout: 8000, maxBuffer: 65536 }, (error, stdout) =>
+        resolve(error ? null : /\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?\b/.exec(stdout)?.[0]));
+    }));
+  }
+  const probe = hash && versions.get(hash);
+  const current = await probe;
+  // Не затираем более свежую версию, пришедшую из карточки во время пробы.
+  if (probe && !current && versions.get(hash) === probe) versions.delete(hash);
+  if (!technical && current) lastStatusHash = hash;
+  const changed = saved?.version && current && current !== saved.version;
+  const valid = matchesProbe(saved, cli) && !changed;
+  const note = changed ? ' (версия изменилась, проба была на ' + saved.version + ')' :
+    replaced ? ' (изменился SHA-256 CLI, предыдущая версия ' + (saved?.version || previous[0]?.kimiVersion || 'неизвестна') + ')' :
+    saved && !valid ? ' (прошлая проба ' + saved.version + ' недействительна)' : '';
+  return (current || 'не определена') + note + '; совместимость: ' +
+    (valid ? 'проверена, MCP проверен' : 'не проверена, нужна новая проба с MCP');
 }
 // Только явный шаг разрешённой установки/живой приёмки. Сервер и техническая MCP-проба
 // не вызывают CLI ради справки; таймаут относится только к --version/--help, не к поручению.
@@ -157,9 +200,9 @@ function inspect({ file = binary(), cwd, tempFolder, prefixArgs = [], timeoutMs 
 // Фиксирует результаты отдельной живой приёмки; сама проверка файлов/потока этим вызовом не выполняется.
 function recordCompatibility(result, state = require('./paths').stateDir) {
   if (process.env.MOST_PROBE_ONLY === '1') throw Error('Техническая проба не подтверждает совместимость Kimi.');
-  if (!result || !result.path || result.sha256 !== identity(result.path).sha256 || !result.version || result.delivery !== true || result.parsing !== true || result.detection !== true)
+  if (!result || !result.path || result.sha256 !== identity(result.path).sha256 || !result.version || result.delivery !== true || result.parsing !== true || result.detection !== true || result.mcp !== true)
     throw Error('Нет полного результата живой проверки совместимости Kimi.');
   const record = { ...result, policy: POLICY, status: 'passed', at: new Date().toISOString() };
   const target = path.join(state, 'kimi-compatibility.json'); require('./team-git').atomic(target, JSON.stringify(record, null, 2)); return record;
 }
-module.exports = { POLICY, POLICY_V1, READ_TOOLS, MODELS, DEFAULT, sha, model, refusal, profileSpec, profile, cliEnv, ENV_ALLOW, binary, identity, args, parser, analyze, compatibility, inspect, recordCompatibility, implementationHash, IMPL_FILES };
+module.exports = { POLICY, POLICY_V1, READ_TOOLS, MODELS, DEFAULT, sha, model, refusal, profileSpec, profile, cliEnv, ENV_ALLOW, binary, identity, args, parser, analyze, compatibility, versionStatus, inspect, recordCompatibility };

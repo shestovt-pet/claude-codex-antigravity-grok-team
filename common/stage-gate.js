@@ -46,6 +46,72 @@ function allJobs(snapshot) {
   });
 }
 const belongs = (j, w, s) => (j.workName || j.work) === w.name && (j.stageId === s.id || (!j.stageId && (j.stage === s.id || j.stage === s.title)));
+function routeStage(a, root = repoRoot) {
+  if (!/^[a-z0-9-]{1,40}$/.test(a?.work || '') || !a.stage) return null;
+  const file = path.join(root, 'works', name(a.work) + '.json');
+  if (!fs.existsSync(file)) return null;
+  const work = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const stages = work.stages.filter(s => s.id === a.stage || s.title === a.stage);
+  return stages.length === 1 ? { work, stage: stages[0], file } : null;
+}
+function routeVersion(work, stage) {
+  if (stage.rules_version >= 14 || stage.level || stage.version || stage.material?.length) return version(work, stage);
+  return null;
+}
+function routeVoteRefusal(a, member, routeId) {
+  if (require('./access').jobSession()) return null; // Подпоручение — совещательное.
+  const bound = a.role === 'проверка' && routeStage(a);
+  if (!bound && !a.change) return null;
+  const members = require('./members');
+  const seat = members.receiver(member);
+  if (!seat || !members.voters({ external: true }).some(v => v.id === seat.id)) return 'нет допуска к голосованию';
+  const family = seat.family;
+  const voting = ['running', 'queued', 'done', 'applied', 'cancelling'];
+  const jobs = allJobs().filter(j => j.routeId !== routeId && j.role === 'проверка' && voting.includes(j.status) && !j.parentJob);
+  if (bound) {
+    const { work, stage } = bound, v = routeVersion(work, stage);
+    routeAuthors(work, stage, allJobs());
+    const ps = stage.author ? parts(stage) : [];
+    if (ps.some(p => (p.families || [p.family]).includes(family))) return 'семья автора этапа';
+    if (!a.replaces && jobs.some(j => belongs(j, work, stage) && (!v || hasVersion(task(j), v)) && members.familyOf(j.who) === family))
+      return 'семья уже проверяет эту редакцию';
+  }
+  if (a.change) {
+    const c = require('./change-review').record(a, require('./paths').stateDir, member);
+    const clone = path.join(repoRoot, '.work', c.name);
+    const authors = allJobs().filter(j => j.write && j.folder && samePath(j.folder, clone) && (j.status === 'done' || j.partialHandoff));
+    if ((c.authorFamilies || []).includes(family) || authors.some(j => reviewerFamily(j) === family)) return 'семья автора изменения';
+    if ((c.verdicts || []).some(v => v.candidate === c.candidate && members.familyOf(v.who) === family) ||
+        jobs.some(j => j.changeReview?.name === c.name && j.changeReview.candidate === c.candidate && members.familyOf(j.who) === family))
+      return 'семья уже проверяет эту редакцию изменения';
+  }
+  return null;
+}
+function routeAuthors(w, s, jobs) {
+  if (!s.author) return;
+  for (const author of jobs.filter(j => belongs(j, w, s) && j.reroute?.length && (j.role === 'текст' || j.write) &&
+      (j.partialHandoff?.changes?.length || ['done', 'applied'].includes(j.status)))) {
+    const selections = Array.isArray(s.author) ? s.author : [s.author];
+    const targets = named(task(author), selections);
+    const first = require('./members').receiver(author.reroute[0].from, require('./members').all())?.family;
+    const family = reviewerFamily(author);
+    for (const p of targets.length ? targets : selections.length === 1 ? selections : []) {
+      const previous = p.authors || [{ family: p.family, model: p.model }];
+      if (!previous.some(a => a.family === first || a.family === family)) continue;
+      const partial = jobs.filter(j => j.routeId === author.routeId && j.partialHandoff?.changes?.length);
+      const contributors = partial.map(j => ({ family: reviewerFamily(j), model: j.reportedModel || j.model }));
+      if (!author.write || author.writes?.length || author.writeCheck?.changed?.length)
+        contributors.push({ family, model: author.reportedModel || author.model });
+      if (!contributors.length) continue;
+      if (contributors.some(a => !a.model)) continue;
+      const others = previous.filter(a => a.family !== first);
+      const actual = [...new Map([...others, ...contributors].map(a => [a.family, a])).values()];
+      Object.assign(p, actual[0]);
+      p.authors = actual;
+      p.families = actual.map(a => a.family);
+    }
+  }
+}
 function reviewerFamily(j) {
   const info = require('./provenance').reviewerInfo(j, j.who);
   if (info.mismatch) throw Error(j.id + ': requested/reported model mismatch; вердикт требует выяснения маршрута.');
@@ -206,6 +272,7 @@ async function unavailable(who, jobs) {
   throw Error('Замена без подтверждённой нехватки или аварии: ' + who);
 }
 function currentRows(w, s, jobs, v, explicit = [], snapshot) {
+  explicit = explicit.map(id => require('./reroute').resolvedReview(id)?.id || id);
   const rows = [];
   for (const j of jobs.filter(j => belongs(j, w, s) && (['проверка', 'совет'].includes(j.role) || explicit.includes(j.id)))) {
     if (!explicit.includes(j.id) && (j.status !== 'done' || !hasVersion(task(j), v))) continue;
@@ -310,6 +377,7 @@ async function evaluateCurrent(w, s, old, jobs, snapshot) {
   if (s.state === 'принят' || s.criterion_met) require('./members').requiredVoters();
   jobs ??= allJobs(snapshot);
   jobs = jobs.filter(j => j.who !== 'grok');
+  routeAuthors(w, s, jobs);
   if (s.rules_version > 16) throw Error('Неизвестная версия правил этапа.');
   conductorLimits(s, old);
   if (s.rules_version >= 15) return require('./stage-gate-v15').evaluate(w, s, old, jobs, snapshot);
@@ -351,10 +419,11 @@ async function evaluateCurrent(w, s, old, jobs, snapshot) {
     }
   }
   const missing = [], negatives = [], advisories = [], occupiedAll = [];
+  const routed = require('./reroute').unavailableReviewers(w, s, v);
   s.gate.quorum = [];
   for (const p of ps) {
     const applicable = rows.filter(j => covers(j, p, ps));
-    const req = required(p, s);
+    const req = required(p, s).filter(f => !routed.has(f) || applicable.some(j => j.family === f));
     s.gate.quorum.push({ part: p.part || '', needed: req.length, families: req });
     if (!req.some(f => f !== 'fresh')) missing.push((p.part || 'этап') + ': нет допустимой внешней голосующей семьи');
     const normal = applicable.filter(j => j.replaces || (j.role !== 'совет' && req.includes(j.who === 'fresh' ? 'fresh' : j.family)));
@@ -501,5 +570,5 @@ async function prepareLocked(a, who, root) {
   atomic(file, JSON.stringify(w, null, 2) + '\n');
   return a;
 }
-module.exports = { checkArtifacts, reviewerFamily, normalize, evaluate, evaluateCurrent, prepareJob, allJobs, parts, version, covers, verdict, registerFile, replacement, currentRows,
-  belongs, hasVersion, task, at, compare, named, reviewed, freshRows, sources, sameDecision };
+module.exports = { checkArtifacts, reviewerFamily, normalize, evaluate, evaluateCurrent, prepareJob, allJobs, parts, version, covers, verdict, registerFile, replacement, currentRows, routeStage, routeVoteRefusal,
+  belongs, hasVersion, routeVersion, task, at, compare, named, reviewed, freshRows, sources, sameDecision };

@@ -58,6 +58,37 @@ T('регистрация инструментов не снимает табл�
   } finally { rmrf(state); }
 });
 
+T('630: регистрация job без обхода карточек и снимка чата, неоднозначный отправитель отклонён', () => {
+  const state = tmp('job');
+  try {
+    const code = `
+      const fs = require('fs'), path = require('path'), assert = require('assert');
+      const state = process.env.MOST_STATE_DIR;
+      const save = dir => {
+        fs.mkdirSync(path.join(state, dir), { recursive: true });
+        fs.writeFileSync(path.join(state, dir, 'parent.json'), JSON.stringify({ id: 'parent', status: 'running' }));
+      };
+      save('codex-jobs');
+      const store = require('./common/team-store'), identity = require('./common/job-identity');
+      const origin = require('./common/chat-origin'), access = require('./common/access');
+      let scans = 0;
+      origin.setAsyncTableForTest(async () => { scans++; return []; });
+      store.scan = () => { scans++; return []; };
+      store.list = () => { scans++; return { jobs: [], errors: [] }; };
+      assert(access.offered('deepseek', 'deepseek_send'));
+      assert(!access.offered('team', 'team_change'));
+      assert.equal(identity.currentJob().member, 'codex');
+      save('kimi-jobs');
+      assert.equal(identity.currentJob(), null);
+      assert(!access.offered('deepseek', 'deepseek_send'));
+      origin.primeAsync().then(() => assert.equal(scans, 0));
+    `;
+    const env = { ...process.env, MOST_STATE_DIR: state, MOST_REPO_ROOT: REPO, MOST_CLIENT: 'job', MOST_JOB_ID: 'parent' };
+    delete env.MOST_TEST_CHAT_ORIGIN;
+    execFileSync(process.execPath, ['-e', code], { cwd: REPO, env, windowsHide: true });
+  } finally { rmrf(state); }
+});
+
 // (3) Фоновое вычисление происхождения (primeAsync) заполняет кэш без блокировки событийного цикла; под тестовой подменой —
 //     не нужно (noop). Проверяем, что primeAsync при подставленном входе-таблице строит решение в built и дальнейший ok() его берёт.
 T('chat-origin.primeAsync заполняет кэш из асинхронной таблицы, ok() берёт его', async () => {

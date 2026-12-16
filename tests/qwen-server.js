@@ -70,11 +70,13 @@ function setPause(paused) {
 const text = r => r.content.map(c => c.text).join('\n');
 const read = id => JSON.parse(fs.readFileSync(path.join(jobs, id, 'card.json'), 'utf8'));
 const count = () => fs.existsSync(jobs) ? fs.readdirSync(jobs, { withFileTypes: true }).filter(e => e.isDirectory()).length : 0;
-const call = (name, args = {}, client = main) => client.callTool({ name: 'qwen_' + name, arguments: args });
+const call = (name, args = {}, client = main) => client.callTool({
+  name: 'qwen_' + name, arguments: name === 'send' ? { reroute: false, ...args } : args,
+});
 async function send(task, args = {}) {
   const response = await call('send', { task, ...args });
-  assert(!response.isError, text(response));
-  const id = /Номер поручения: ([\w-]+)/.exec(text(response))?.[1];
+  if (response.isError) assert.match(text(response), /^никто не доступен: qwen —/);
+  const id = /Номер поручения: ([\w-]+)/.exec(text(response))?.[1] || response._meta?.routeJobId;
   assert(id, text(response));
   return id;
 }
@@ -150,19 +152,20 @@ const tests = [
     try {
       const r = await call('send', { task: 'Вопрос' });
       assert(r.isError);
-      assert.match(text(r), /Qwen на паузе/);
+      assert.match(text(r), /qwen — участник на паузе/);
       assert.equal(count(), 0);
     } finally { setPause(false); }
   }],
-  ['очередь, материал и files, параметры HTTP, результат и requested_only', async () => {
+  ['очередь, материал и files, параметры HTTP, результат и модель ответа', async () => {
     const materialText = 'МАТЕРИАЛ\n' + 'я'.repeat(310000) + '\nКОНЕЦ МАТЕРИАЛА';
     const args = { text: materialText, files: [{ path: material, lines: '2' }], level: 'strong', request_id: 'repeat' };
     const id = await send('Извлеките число', args);
     const r = await call('result', { id, wait_sec: 20 });
     assert(!r.isError, text(r));
     assert.match(text(r), /Число: 42/);
-    assert.match(text(r), /requested_only/);
-    assert.doesNotMatch(text(r), /скрытое рассуждение|иная-модель-из-ответа/);
+    assert.match(text(r), /provider_reported/);
+    assert.match(text(r), /запрошено thinkingcap-qwen4, ответила иная-модель-из-ответа/);
+    assert.doesNotMatch(text(r), /скрытое рассуждение/);
     const card = read(id), { temperature, top_p, top_k, stream, messages, model: requested, reasoning_effort } = backend.requests.at(-1).body;
     assert.deepEqual({ temperature, top_p, top_k, stream, requested, reasoning_effort },
       { temperature: 1.0, top_p: 0.95, top_k: 20, stream: false, requested: model, reasoning_effort: 'high' });
@@ -178,13 +181,15 @@ const tests = [
     assert.equal(card.status, 'done');
     assert.equal(card.level, 'strong');
     assert.equal(card.modelConfirmed, false);
-    assert.equal(card.provenance.evidence_level, 'requested_only');
-    assert.equal(card.provenance.provider_reported_text_model, 'unknown');
+    assert.equal(card.provenance.evidence_level, 'provider_reported');
+    assert.equal(card.provenance.provider_reported_text_model, 'иная-модель-из-ответа');
     assert.equal(fs.readFileSync(card.resultFile, 'utf8'), 'Число: 42');
     assert.equal(backend.requests.at(-1).body.response_format, undefined);
     assert.deepEqual(backend.preflight.at(-1), { route: '/tokenize', body: { content: prompt } });
     const next = await send('Другой вопрос на том же материале', { ...args, request_id: 'next' });
     await call('result', { id: next, wait_sec: 20 });
+    assert.equal(read(next).modelConfirmed, true);
+    assert.equal(read(next).reportedModel, model);
     assert.equal(backend.requests.at(-1).body.messages[0].content, prompt.replace(/Извлеките число$/, 'Другой вопрос на том же материале'));
     const before = count();
     assert.equal(await send('Извлеките число', args), id);
@@ -249,7 +254,7 @@ const tests = [
       const id = await send('Слишком много', { text: 'Текст материала', files: [{ path: material, lines: '2' }] });
       const r = await call('result', { id, wait_sec: 20 });
       assert.equal(read(id).status, 'failed');
-      assert.match(text(r), /материал 12289 токенов больше окна 16384: разделить на части или отдать Kimi/);
+      assert.match(text(r), /материал 12289 токенов больше окна 16384: разделите на части/);
       assert.equal(backend.requests.length, before);
       const checks = backend.preflight.slice(preflight);
       assert.deepEqual(checks.map(check => check.route), ['/tokenize']);

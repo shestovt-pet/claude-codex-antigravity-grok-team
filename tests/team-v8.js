@@ -119,7 +119,7 @@ test('Р4/Р5: проверки правил из замысла, без изм�
   assert.equal((text('rules/claude.md').match(/## История выключенного участника/g) || []).length, 1);
   assert(!text('rules/claude.md').includes('Жёсткое ревью замысла и итога, сбор и чтение больших материалов — Grok.'));
 });
-test('Р2/Р3: сервер — --model, карточка, ответ, повтор той же моделью и гостевая очередь', async () => {
+test('Р2/Р3: сервер — --model, карточка, ответ, гостевая очередь без автоповтора', async () => {
   const { Client } = require('@modelcontextprotocol/sdk/client/index.js'), { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
   write(path.join(RUN, 'logs/cli-test.log'), 'applyAuthResult: email=test@example.invalid\n');
   const s = snapshot(); json(process.env.MOST_AGY_QUOTA_FILE, s.data);
@@ -134,7 +134,7 @@ test('Р2/Р3: сервер — --model, карточка, ответ, повт�
   const text = r => r.content.map(c => c.text || '').join('\n');
   async function send(client, name, model) {
     const folder = path.join(RUN, name); fs.mkdirSync(folder);
-    const response = text(await client.callTool({ name: 'antigravity_send', arguments: { folder, task: 'Проверь [[FAKE:quota]]', ...(model ? { model } : {}) } }));
+    const response = text(await client.callTool({ name: 'antigravity_send', arguments: { reroute: false, folder, task: 'Проверь [[FAKE:quota]]', ...(model ? { model } : {}) } }));
     const id = /Задание (\S+) (?:запущено|в очереди)/.exec(response)?.[1]; assert(id, response); return id;
   }
   async function wait(client, id) {
@@ -142,7 +142,7 @@ test('Р2/Р3: сервер — --model, карточка, ответ, повт�
     for (let i = 0; i < 25; i++) {
       result = text(await client.callTool({ name: 'antigravity_result', arguments: { id, wait_sec: 1 } }));
       card = read(path.join(RUN, 'state/jobs', id, 'card.json'));
-      if (card.status === 'waiting_quota') return { result, card };
+      if (card.status === 'failed' && card.routeFailure?.kind === 'quota') return { result, card };
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.fail(JSON.stringify(card));
@@ -153,35 +153,43 @@ test('Р2/Р3: сервер — --model, карточка, ответ, повт�
   try { guestId = await send(guest.client, 'guest'); } finally { await guest.client.close(); await guest.transport.close(); }
   const main = await open();
   try {
-    for (const [id, expected, reset] of [[guestId, list[0].id, future], [await send(main.client, 'default'), list[0].id, future], [await send(main.client, 'explicit', 'claude-test'), list[1].id, otherReset]]) {
+    const check = async (id, expected, reset) => {
       const { card, result } = await wait(main.client, id);
       assert.equal(card.modelId, expected); assert.equal(card.retry.args[card.retry.args.indexOf('--model') + 1], expected);
-      assert.equal(Date.parse(card.nextAttemptAt), Date.parse(reset) + 60000);
-      assert(result.includes(card.nextAttemptAt)); assert.match(result, /Свободные модели Antigravity/);
+      assert.equal(Date.parse(card.routeFailure.reset), Date.parse(reset) + 60000);
+      assert.equal(card.nextAttemptAt ?? null, null);
+      assert(result.includes(card.routeFailure.reset));
       const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).filter(c => c.cwd === card.papka);
       assert.equal(calls.length, 1); assert.equal(calls[0].model, expected);
-    }
+      const file = path.join(RUN, 'state/jobs', id, 'card.json');
+      json(file, { ...card, archived: true });
+    };
+    await check(guestId, list[0].id, future);
+    await check(await send(main.client, 'default'), list[0].id, future);
+    await check(await send(main.client, 'explicit', 'claude-test'), list[1].id, otherReset);
     for (const condition of ['mismatch', 'unknown-app', 'unknown-agy']) {
       const unconfirmed = snapshot();
       if (condition === 'mismatch') unconfirmed.data.userStatus.email = 'other@example.invalid';
       if (condition === 'unknown-app') delete unconfirmed.data.userStatus.email;
       write(path.join(RUN, 'logs/cli-test.log'), condition === 'unknown-agy' ? 'no authentication record\n' : 'applyAuthResult: email=test@example.invalid\n');
       json(process.env.MOST_AGY_QUOTA_FILE, unconfirmed.data);
-      const before = Date.now(), id = await send(main.client, condition), { card, result } = await wait(main.client, id);
+      const id = await send(main.client, condition), { card, result } = await wait(main.client, id);
       assert.equal(card.model, 'неизвестна'); assert.equal(card.modelId, null); assert.equal(card.modelAccount, null);
       assert(!card.retry.args.includes('--model')); assert.equal(card.knownReset, false); assert.equal(card.quotaResetTime, null);
-      assert(Date.parse(card.nextAttemptAt) >= before + 1800000 && Date.parse(card.nextAttemptAt) <= Date.now() + 1800000);
+      assert.equal(card.nextAttemptAt ?? null, null);
+      assert.equal(card.routeFailure.reset ?? null, null);
+      json(path.join(RUN, 'state/jobs', id, 'card.json'), { ...card, archived: true });
       assert.match(result, /Время сброса своей модели неизвестно/);
       const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).filter(c => c.cwd === card.papka);
       assert.equal(calls.length, 1); assert.equal(calls[0].model, null);
     }
     write(path.join(RUN, 'logs/cli-test.log'), 'applyAuthResult: email=test@example.invalid\n');
     json(process.env.MOST_AGY_QUOTA_FILE, { closed: true });
-    const before = Date.now(), unknownId = await send(main.client, 'unknown');
+    const unknownId = await send(main.client, 'unknown');
     const unknown = await wait(main.client, unknownId);
     assert.equal(unknown.card.model, 'неизвестна'); assert.equal(unknown.card.modelId, null);
     assert(!unknown.card.retry.args.includes('--model')); assert.equal(unknown.card.knownReset, false);
-    assert(Date.parse(unknown.card.nextAttemptAt) >= before + 1800000 && Date.parse(unknown.card.nextAttemptAt) <= Date.now() + 1800000);
+    assert.equal(unknown.card.nextAttemptAt ?? null, null);
     assert.match(unknown.result, /Время сброса своей модели неизвестно/);
     assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).find(c => c.cwd === unknown.card.papka).model, null);
     // Новый процесс поднимает сохранённое ожидание; меняем только срок в тестовой карточке.
@@ -191,15 +199,11 @@ test('Р2/Р3: сервер — --model, карточка, ответ, повт�
   s.data.userStatus.cascadeModelConfigData.defaultOverrideModelConfig.modelOrAlias.model = 'MODEL_1'; json(process.env.MOST_AGY_QUOTA_FILE, s.data);
   const resumed = await open();
   try {
-    for (let i = 0; i < 40; i++) {
-      const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).filter(c => c.cwd === saved.papka);
-      if (calls.length === 2) break;
-      await new Promise(resolve => setTimeout(resolve, 250));
-    }
+    await new Promise(resolve => setTimeout(resolve, 1200));
     const { card } = await wait(resumed.client, guestId);
-    assert.equal(card.modelId, list[0].id); assert.equal(Date.parse(card.nextAttemptAt), Date.parse(future) + 60000);
+    assert.equal(card.modelId, list[0].id);
     const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse).filter(c => c.cwd === saved.papka);
-    assert.equal(calls.length, 2); assert(calls.every(c => c.model === list[0].id));
+    assert.equal(calls.length, 1); assert(calls.every(c => c.model === list[0].id));
   } finally { await resumed.client.close(); await resumed.transport.close(); }
 });
 (async () => {

@@ -11,7 +11,7 @@ module.exports = ({ test, f, client, text }) => {
   function internals(who, names) {
     const Module = require('module'), file = path.resolve(__dirname, '../servers', who, 'index.js');
     const m = new Module(file, module); m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
-    const source = fs.readFileSync(file, 'utf8'), end = source.lastIndexOf('\n(async () => {');
+    const source = fs.readFileSync(file, 'utf8'), end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {'));
     assert(end > 0); m._compile(source.slice(0, end) + '\nmodule.exports = { ' + names + ' };', file);
     return m.exports;
   }
@@ -23,7 +23,11 @@ module.exports = ({ test, f, client, text }) => {
   async function asJob(who, fn, extra) {
     const old = { ...process.env }, p = parent(who, extra);
     Object.assign(process.env, fallback.jobEnv(p.id));
-    try { return await fn(p); } finally { save(who, { ...p, status: 'done' }); for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); }
+    // Имитируем реальный отпечаток родителя для проверки отправителя, включая время запуска.
+    process.env.MOST_TEST_PROCESS_TREE = JSON.stringify([{ pid: 'self', ppid: p.childPid },
+      { pid: p.childPid, ppid: 1, startedAt: p.startedAt }]);
+    fallback.reset();
+    try { return await fn(p); } finally { fallback.reset(); save(who, { ...p, status: 'done' }); for (const k of Object.keys(process.env)) if (!(k in old)) delete process.env[k]; Object.assign(process.env, old); }
   }
   test('fix5 #1: jobEnv Claude предоставляет инструменты гостя без прав дирижёра', async () => {
     await asJob('claude', async p => {
@@ -326,7 +330,7 @@ module.exports = ({ test, f, client, text }) => {
   test('fix5 #14: номер только из своей строки; все права и отрицательные обязательны', () => {
     const Module = require('module'), file = path.resolve(__dirname, '../tools/matrix-probe.js');
     const m = new Module(file, module); m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
-    const source = fs.readFileSync(file, 'utf8'), start = source.lastIndexOf('\n(async () => {');
+    const source = fs.readFileSync(file, 'utf8'), start = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {'));
     m._compile((start >= 0 ? source.slice(0, start) + '\nmodule.exports = {};' : source), file);
     const probe = m.exports;
     assert.equal(typeof probe.idOf, 'function');
@@ -362,7 +366,7 @@ module.exports = ({ test, f, client, text }) => {
     const Module = require('module'), file = path.join(__dirname, 'team-v14-bridges.js'), oldEnv = { ...process.env };
     const quota = require('../common/quota-line'), old = quota.quotaLine;
     try {
-      const source = fs.readFileSync(file, 'utf8'), end = source.lastIndexOf('\n(async () => {');
+      const source = fs.readFileSync(file, 'utf8'), end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {'));
       const m = new Module(file, module); m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
       m._compile(source.slice(0, end) + '\nmodule.exports = tests.find(t => t.name.startsWith("15:")).fn;', file);
       quota.quotaLine = async () => 'данные не предоставлены; семья anthropic';

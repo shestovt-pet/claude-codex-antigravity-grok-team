@@ -69,11 +69,13 @@ $PartialModeMiB= 3072   # 3..9 GiB free: partial mode
 $WatchLog       = Join-Path $Root 'watchdog.log'
 $WatchMutexName = 'Local\ThinkingCapWatchOnly' + $Port
 $ServerInfoFile = Join-Path $Root 'server-info.json'
+$UpgradeFile    = Join-Path $Root ('upgrade-gpu-{0}.txt' -f $Port)
+$MinOffloadMiB  = [Math]::Max($PartialModeMiB, ($FitTotal[40] + $MarginMiB + $CudaCtxMiB + $FitCorrectionMiB))
 
-# Context per mode (total -c, split by --parallel 2). q8 KV keeps the larger
-# windows affordable. The fit correction above already covers the larger KV.
+# One slot in every mode. GPU and PARTIAL use a 65536-token window. CPU keeps 131072.
+# q8 KV and the fit correction above cover the GPU and PARTIAL layouts.
 $ModeCtx = @{ 'GPU' = 65536; 'PARTIAL' = 65536; 'CPU' = 131072 }
-$Parallel = 2
+$Parallel = 1
 $KvArgs = @('-ctk', 'q8_0', '-ctv', 'q8_0')
 
 $BaseArgs = @(
@@ -222,6 +224,8 @@ function Write-ServerInfo {
         started_at        = $ServerStart.ToString('o')
         pid               = $ServerPid
         free_at_launch_mib = $FreeAtLaunch
+        min_offload_mib    = $MinOffloadMiB
+        can_upgrade        = (-not $CpuOnly)
         written_at        = (Get-Date).ToString('o')
     }
     try {
@@ -403,6 +407,7 @@ while ($true) {
     Set-Content -LiteralPath $PidFile -Value $serverPid -Encoding ASCII
 
     $idleStop = $false
+    $upgrade = $false
     if ($serverPid) {
         $serverStart = $started
         try { $serverStart = (Get-Process -Id $serverPid -ErrorAction Stop).StartTime } catch { }
@@ -413,6 +418,20 @@ while ($true) {
         while (-not $proc.HasExited) {
             Start-Sleep -Seconds 2
             if ($proc.HasExited) { break }
+            if ($mode -eq 'CPU' -and -not $CpuOnly -and (Test-Path -LiteralPath $UpgradeFile)) {
+                $requestedPid = (Get-Content -LiteralPath $UpgradeFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+                if ($requestedPid -eq [string]$serverPid -and (Get-FreeVramMiB) -ge $MinOffloadMiB -and -not (Test-ServerBusy)) {
+                    $helper = Join-Path $PSScriptRoot 'stop-llama-graceful.ps1'
+                    if (Test-Path -LiteralPath $helper) {
+                        & $helper -TargetPid $serverPid
+                    }
+                    if (-not $proc.HasExited -and -not (Test-ServerBusy)) {
+                        Stop-Process -Id $serverPid -Force -ErrorAction SilentlyContinue
+                    }
+                    if ($proc.WaitForExit(5000)) { $upgrade = $true; break }
+                }
+                Remove-Item -LiteralPath $UpgradeFile -ErrorAction SilentlyContinue
+            }
             if (((Get-Date) - $lastIdleCheck).TotalSeconds -lt 60) { continue }
             $lastIdleCheck = Get-Date
 
@@ -455,6 +474,11 @@ while ($true) {
     try { $code = $proc.ExitCode } catch { }
     $secs = [int]((Get-Date) - $started).TotalSeconds
     Remove-Item -LiteralPath $PidFile -ErrorAction SilentlyContinue
+
+    if ($upgrade) {
+        Write-Log ("wrapper: CPU PID {0} stopped to use available VRAM" -f $serverPid)
+        continue
+    }
 
     if ($idleStop) {
         Write-Log ("wrapper: idle stop after {0} min (uptime {1}s, PID {2})" -f $IdleMinutes, $secs, $serverPid)

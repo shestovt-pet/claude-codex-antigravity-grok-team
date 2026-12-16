@@ -4,6 +4,7 @@ const provenance = require('../../common/provenance');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { z } = require('zod');
+const reroute = require('../../common/reroute');
 const fs = require('fs'),
   path = require('path'),
   os = require('os'),
@@ -13,7 +14,7 @@ const { stateDir, canon } = require('../../common/paths'),
   locks = require('../../common/locks');
 const { format } = require('../../common/format');
 const { classifyCodex, retryPlan, codexQuota, quotaText, command } = require('../../common/quota');
-const { readCard, logFailure, guarded } = require('../../common/cards');
+const { readCard, readJobCard, logFailure, guarded } = require('../../common/cards');
 const access = require('../../common/access');
 const restartHold = require('../../common/restart-hold');
 const writeLock = require('../../common/write-lock'),
@@ -24,7 +25,7 @@ function admitExecution() {
   restartServer ||= restartHold.server(stateDir, 'codex');
   restartHold.assertAdmitted(stateDir, restartServer);
 }
-const VERSION = '0.5.9',
+const VERSION = require('../../package.json').version,
   dir = path.resolve(process.env.MOST_CODEX_JOBS_DIR || path.join(stateDir, 'codex-jobs'));
 const archive =
   process.env.MOST_CODEX_ARCHIVE_DIR ||
@@ -53,6 +54,7 @@ function file(id) {
 }
 
 function save(j) {
+  reroute.tag(j);
   const p = file(j.id),
     tmp = p + '.' + randomUUID() + '.tmp';
   try {
@@ -80,9 +82,10 @@ function save(j) {
   }
 }
 
-function load(id) {
+function load(id, retryMissingBundle = false) {
   try {
-    const job = readCard(file(id));
+    const source = file(id);
+    const job = retryMissingBundle ? readJobCard(source, path.join(dir, id, 'card.json')) : readCard(source);
     if (job.resultFile) job.resultFile = require('../../common/team-store').resultPath(job, dir);
     return job;
   } catch (e) {
@@ -114,8 +117,8 @@ async function mutate(id, fn) {
   }
 }
 
-async function normalized(id) {
-  let j = load(id);
+async function normalized(id, retryMissingBundle = false) {
+  let j = load(id, retryMissingBundle);
   if (access.guest()) return j;
   if (
     !j.archived &&
@@ -271,6 +274,8 @@ async function execute(job, folderLock) {
   function line(s) {
     try {
       const e = JSON.parse(s);
+      if (e.type === 'error' || e.type === 'turn.failed' || e.is_error)
+        job.providerFailure = require('../../common/route-failure').provider(e.error || e) || job.providerFailure;
       provenance.observe(job, 'codex', provenance.codexObservation(e));
       if (e.type === 'thread.started') {
         job.threadId = e.thread_id;
@@ -283,7 +288,7 @@ async function execute(job, folderLock) {
       if (f.kind !== 'none') failure = f;
     } catch {}
   }
-  async function finish(code, error) {
+  async function finish(code, error, launchError = false, signal) {
     if (done) return;
     done = true;
     clearTimeout(timer);
@@ -305,6 +310,14 @@ async function execute(job, folderLock) {
         clearFormat();
       }
       await mutate(job.id, (c) => {
+        if (c.routeId && c.stopConfirmed && ['failed', 'rerouted'].includes(c.status) && c.routeFailure) {
+          c.lateResult = { at: new Date().toISOString(), exitCode: code, completed: !!completed };
+          return;
+        }
+        const routeFailure = require('../../common/route-failure');
+        if (!c.stopReason && (error || code !== 0 || !completed))
+          routeFailure.record(c, launchError ? routeFailure.make('launch') : job.providerFailure || routeFailure.provider(error || errors) ||
+            (routeFailure.execDead(code, signal) ? routeFailure.make('exec_dead') : null));
         if (job.write && formatResult) Object.assign(c, formatResult);
         if (!writes) { c.writes = null; c.writesUnknown = 'список записанных файлов не составлен'; }
         else if (c.writes !== null) {
@@ -471,11 +484,11 @@ async function execute(job, folderLock) {
     child.stdin.on('error', () => {});
     child.on(
       'error',
-      guarded((e) => finish(null, e.message)),
+      guarded((e) => finish(null, e.message, true)),
     );
     child.on(
       'close',
-      guarded((code) => finish(code)),
+      guarded((code, signal) => finish(code, null, false, signal)),
     );
     await mutate(job.id, (c) => {
       c.childPid = child.pid; c.childStartedAt = new Date().toISOString();
@@ -503,7 +516,7 @@ async function execute(job, folderLock) {
     );
     child.stdin.end(require('../../common/prompt-order').build(job)); // cache-622 М1: шапка → материал → вложения → задача
   } catch (e) {
-    await finish(null, e.message);
+    await finish(null, e.message, true);
   }
 }
 
@@ -583,7 +596,7 @@ async function send(a) {
   const support = require('../../common/brief-support');
   const extra = support.text(support.support(a.folder, a.opora));
   if (extra) a.text = (a.text || '') + extra;
-  if (!currentBinary() && !access.guest()) throw Error('Исполнитель Codex не найден. Укажите CODEX_PATH.');
+  if (!currentBinary() && !access.guest()) throw require('../../common/route-failure').error('launch', 'Исполнитель Codex не найден. Укажите CODEX_PATH.');
   if (closing) throw Error('Сервер останавливается.');
   // team-v63 (п.5): не запускать CLI при действующей отметке «лимит исчерпан» (меньше 10 минут, без позднего успеха);
   // force — пробовать всегда. Позже окно могло закончиться — пропускаем и пробуем по-настоящему.
@@ -591,7 +604,11 @@ async function send(a) {
   // единственный участник сценария под лимитом всё равно запускался бы на продолжении. Проверка общая для нового и продолжения.
   if (a.force !== true && !access.guest()) {
     const qm = require('../../common/quota-mark').blocked(list());
-    if (qm.blocked) return reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('Codex', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.');
+    if (qm.blocked) {
+      const failure = require('../../common/route-failure');
+      return { ...reply({ status: 'waiting_quota' }, require('../../common/quota-mark').refusalText('Codex', qm.at, qm.kind), qm.kind === 'balance' ? 'Пополните счёт и передайте force: true.' : 'Дождитесь сброса или передайте force: true.'),
+        _meta: { routeFailure: failure.make(qm.kind === 'balance' ? 'no_money' : 'quota', undefined, qm.reset) } };
+    }
   }
   // team-v63 (п.1): вложения читаются мостом сейчас (отказ на нечитаемом файле — до постановки).
   // team-v63 (п.16): гостю-исполнителю без полного доступа вложения ограничены его папкой поручения; владельцу/доказанному чату — без пределов.
@@ -666,14 +683,14 @@ async function send(a) {
     }
     const mc = require('../../common/model-choice');
     if (!mc.levelOf(a)) { a.model ??= prior?.model; a.effort ??= prior?.effort; }
-    // team-v59 ч4: если ни модель, ни уровень не названы (и не унаследованы при продолжении) — их выбирает мост по классу
-    // задачи (common/model-choice). Названное вызывающим не подменяется (слово вызывающего и владельца сильнее таблицы).
+    // Явное поле сохраняется, второе дополняется из уровня или класса.
     if (a.model !== undefined && !/^[A-Za-z0-9._:-]+$/.test(a.model)) throw Error('Недопустимая модель Codex.');
     if (a.effort !== undefined && !['low', 'medium', 'high', 'xhigh'].includes(a.effort)) throw Error('Недопустимый уровень Codex.');
     if (!access.guest() && restartServer) restartHold.assertAdmitted(stateDir, restartServer, { early: true });
     await require('../../common/stage-gate').prepareJob(a, 'codex');
     const modelChoice = mc.choose('codex', a);
-    if (!modelChoice.named) { a.model = modelChoice.model; a.effort = modelChoice.effort; }
+    a.model ??= modelChoice.model;
+    a.effort ??= modelChoice.effort;
     const modelChoiceLine = mc.line('codex', modelChoice, modelChoice.named, a.model, a.effort);
     const chainFields = require('../../common/job-chain').fields(a);
     const dl = require('../../common/chain-deadline').applyDeadline(chainFields, access.client(), 'codex');
@@ -763,9 +780,11 @@ async function send(a) {
 }
 
 async function queue() {
-  if (access.guest() || !currentBinary() || scanning || closing) return;
+  if (access.guest() || scanning || closing) return;
   scanning = true;
   try {
+    if (!currentBinary()) await reroute.unavailableQueue(list(), mutate);
+    if (!currentBinary()) return;
     await require('../../common/progress').longRunning('Codex', list(), mutate);
     for (const j of list()) {
       if (['queued', 'waiting_quota'].includes(j.status) && require('../../common/chain-deadline').parentTerminal(j)) {
@@ -814,7 +833,7 @@ async function queue() {
       let folderLock = null;
       try {
         if (j.write) {
-          folderLock = await writeLock.acquire(j.folder, { jobId: j.id });
+          folderLock = await writeLock.acquire(j.folder, { jobId: j.id, routeId: j.routeId });
           if (!folderLock.ok) { folderLock = null; continue; }
           const fref = writeFolder.refusal(j.folder, { client: j.from, guest: j.from !== 'claude', fullAccess: fullAccessAllowed(j), owner: j.ownerLabel });
           if (fref) {
@@ -857,8 +876,8 @@ async function queue() {
 }
 const server = new McpServer({ name: 'codex', version: VERSION }, require('../../common/server-instructions').options('codex'));
 function register(name, title, description, inputSchema, fn) {
-  if (!access.offered('codex', name)) return;
-  server.registerTool(name, { title, description, inputSchema: require('../../common/schema').compatible(inputSchema) }, async (a) => {
+  if (name === 'codex_send') inputSchema.reroute = z.boolean().optional();
+  const run = reroute.declare('codex', name, inputSchema, async a => {
     try {
       // team-v62 (взгляд участников): обработчику нужно перенесённое состояние — дождёмся конца первичной миграции (с
       // пределом). initialize/tools/list сюда не попадают. По превышении — понятный текст с предложением повторить.
@@ -876,9 +895,17 @@ function register(name, title, description, inputSchema, fn) {
       try {
         if (a.id) j = { ...load(a.id), status: 'failed' };
       } catch {}
-      return reply(j, 'Ошибка: ' + require('../../common/errors').errorText(e), 'Исправьте причину и повторите запрос.', true);
+      return require('../../common/route-failure').attach(reply(j, 'Ошибка: ' + require('../../common/errors').errorText(e), 'Исправьте причину и повторите запрос.', true), e);
     }
   });
+  if (access.offered('codex', name))
+    server.registerTool(name, { title, description, inputSchema: require('../../common/schema').compatible(inputSchema) }, a => {
+      if (name === 'codex_send') {
+        const refusal = fullAccessRefusal(a);
+        if (refusal) return reply({ status: 'failed' }, refusal, 'Исправьте причину и повторите запрос.', true);
+      }
+      return run(a);
+    });
 }
 register(
   'codex_send',
@@ -916,10 +943,10 @@ register(
   },
   async ({ id, wait_sec, from_char }) => {
     const end = Date.now() + wait_sec * 1000;
-    let j = await normalized(id);
+    let j = await normalized(id, true);
     while (j.status === 'running' && Date.now() < end) {
       await sleep(100);
-      j = await normalized(id);
+      j = await normalized(id, true);
     }
     // team-v56 Л2 (ревью круг 5, М1; круг 6): если готовый результат этого поручения-потомка выдаётся его родителю (например
     // Kimi-отправителю, у которого parentJob потомка == его поручение), фиксируем в карточке потомка факт выдачи
@@ -987,8 +1014,19 @@ async function shutdown() {
   process.exit(0);
 }
 
-(async () => {
+let embedded;
+function routeInit() {
+  return embedded ||= reroute.embeddedRestart('codex').then(value => {
+    restartServer = value;
+    if (value) {
+      void queue().catch(logFailure);
+      setInterval(guarded(queue), Math.min(30000, Number(process.env.MOST_QUEUE_TICK_MS || 1000))).unref();
+    }
+  });
+}
+async function start() {
   restartServer = access.guest() ? null : restartHold.serverAsync(stateDir, 'codex');
+  reroute.bind('codex', restartServer);
   process.stdin.on('close', guarded(shutdown));
   const owner = await locks.startOwner({ version: VERSION, file: __filename });
   if (!owner.ok) throw Error('Не удалось открыть канал владельца.');
@@ -1011,7 +1049,6 @@ async function shutdown() {
       setInterval(guarded(queue), Math.min(30000, Number(process.env.MOST_QUEUE_TICK_MS || 1000))).unref();
     }
   })().catch(logFailure);
-})().catch((e) => {
-  logFailure(e);
-  process.exit(1);
-});
+}
+if (require.main === module) start().catch(e => { logFailure(e); process.exit(1); });
+module.exports = { routeInit, start };

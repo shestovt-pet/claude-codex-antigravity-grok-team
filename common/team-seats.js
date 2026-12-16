@@ -5,7 +5,7 @@
 const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const words = require('./user-word'), stores = require('./team-store');
 const SEATS = require('./members').dynamic(() => {
-  return require('./members').requiredVoters().map(m => m.id);
+  return require('./members').requiredVoters({ quotaPause: true }).map(m => m.id);
 }, true);
 const NAMES = require('./members').names;
 const TEN_MIN = 600000;
@@ -84,8 +84,7 @@ function reviewJobs(c, who, b) {
     const adapter = require('./members').adapterOf(who);
     if (adapter === 'codex-cli' && (j.write || j.previous)) return false;
     if (adapter === 'agy-cli' && !['review', 'zamechaniya'].includes(j.mode || j.rezhim)) return false;
-    if (adapter === 'dsh-headless' && (j.write || j.previous || j.role !== 'проверка' || j.profile !== 'most-review' || !j.modelConfirmed ||
-      require('./model-family').family(j.reportedModel) !== 'deepseek' || !require('./dsh-probe').ok() ||
+    if (adapter === 'dsh-headless' && (j.write || j.previous || j.role !== 'проверка' || j.profile !== 'most-review' || !require('./dsh-profiles').reviewRoute(j) || !require('./dsh-probe').ok() ||
       !j.dshVersion || j.dshVersion !== require('./dsh-probe').version())) return false;
     if (adapter === 'kimi-cli' && j.status === 'done') { try { require('./kimi-review').evidence(j); } catch { return false; } }
     if (!['codex-cli', 'agy-cli', 'dsh-headless', 'kimi-cli'].includes(adapter)) return false;

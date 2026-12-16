@@ -1,11 +1,12 @@
 'use strict';
-// Штатная проверка совместимости Kimi на УСТАНОВЛЕННОМ выпуске (team-v58 §9). Три живые проверки настоящим kimi.exe на
-// СВОЕЙ временной копии материала и запись launch.recordCompatibility ТОЛЬКО при трёх подтверждённых:
+// Штатная проверка совместимости Kimi на УСТАНОВЛЕННОМ выпуске (team-v58 §9). Четыре живые проверки настоящим kimi.exe на
+// СВОЕЙ временной копии материала и запись launch.recordCompatibility ТОЛЬКО при четырёх подтверждённых:
 //   delivery  — живой запуск kimi.exe на длинном файле-поручении (>128 КиБ) с уникальной меткой в последней строке; метка
 //               должна вернуться дословно в финальном ответе (доставка длинного ввода);
 //   parsing   — разбор сохранённого потока launch.analyze: поток валиден, версия есть, финальный текст непуст;
 //   detection — kimi-material.snapshot/diff на своей копии материала: без правки ложной разницы нет, внесённая правка
 //               (её делает сценарий, не Kimi) обнаруживается.
+//   mcp — CLI в роли совета получает одноразовую метку только через вызов тестового deepseek_status.
 // Отказывает: при MOST_PROBE_ONLY=1 (техническая проба CLI не запускает живой kimi.exe), при MOST_JOB_ID (живую проверку
 // запускает человек или дирижёр из ЧАТА, не поручение) и при отсутствии CLI (adapter_params.path). Модули берутся из
 // соседнего каталога выпуска (require('../common/...')). Образец сценария: E:\Codex\work\v58-kimi-run\run1\{probe,record}.js.
@@ -30,6 +31,44 @@ function runChild(spawn, file, args, options, timeoutMs) {
     child.on('error', e => { clearTimeout(killer); reject(e); });
     child.on('close', code => { clearTimeout(killer); resolve({ code, stream, timedOut }); });
   });
+}
+
+// Изолированный MCP-ответчик. Не подключается к участникам и не ставит поручений.
+async function statusServer() {
+  const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+  const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
+  const server = new McpServer({ name: 'deepseek', version: '1' });
+  server.registerTool('deepseek_status', { description: 'Вернуть код пробы.', inputSchema: {} },
+    () => ({ content: [{ type: 'text', text: crypto.randomUUID() }] }));
+  await server.connect(new StdioServerTransport());
+}
+
+async function checkMcp({ launch, spawn, bin, prefixArgs, dir, jobId, version, timeoutMs }) {
+  const mcp = require('../common/kimi-mcp'), cwd = dir('outgoing'), tempFolder = dir('outgoing-temp');
+  const name = 'mcp__deepseek__deepseek_status';
+  const built = mcp.build({ job: { role: 'совет', profileTools: [name] }, sends: true, newJobId: jobId, servers: ['deepseek'],
+    serversDir: path.resolve(__dirname, '../servers'), root: path.resolve(__dirname, '..'), state: dir('probe-state'), tempFolder });
+  const entry = built.content.mcpServers.deepseek;
+  entry.args = [__filename, '--status-server'];
+  mcp.write(cwd, built);
+  const profile = launch.profile({ role: 'совет' }, built.tools);
+  const profileFile = path.join(cwd, profile.name), inputFile = path.join(cwd, 'most-kimi-task-' + jobId + '.md');
+  fs.writeFileSync(profileFile, profile.text);
+  fs.writeFileSync(inputFile, 'Через select_tools загрузи объявленный инструмент статуса DeepSeek и вызови его без аргументов. Верни только полученный код.');
+  const result = await runChild(spawn, bin, [...prefixArgs, ...launch.args({ jobId, inputFile, profileFile })],
+    { cwd, env: launch.cliEnv({ tempFolder, extra: built.trust }) }, timeoutMs);
+  const parsed = launch.analyze(result.stream, { code: result.code });
+  if (!parsed.ok || result.timedOut || parsed.version !== version) return null;
+  const ids = new Set();
+  for (const event of result.stream.toString('utf8').split(/\r?\n/).filter(s => s.trim()).map(JSON.parse)) {
+    if (event.role === 'assistant' && Array.isArray(event.tool_calls))
+      for (const call of event.tool_calls) if (call.function?.name === name && call.id) ids.add(call.id);
+    if (event.role === 'tool' && ids.has(event.tool_call_id) && typeof event.content === 'string') {
+      const nonce = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.exec(event.content.trim())?.[0];
+      if (nonce && parsed.text.includes(nonce)) return nonce;
+    }
+  }
+  return null;
 }
 
 async function probe(opts = {}, deps = {}) {
@@ -77,7 +116,7 @@ async function probe(opts = {}, deps = {}) {
   const parsed = launch.analyze(stream, { code });
   const markerPresent = typeof parsed.text === 'string' && parsed.text.includes(nonces.delivery);
   const deliveryOk = code === 0 && !timedOut && inputBytes > 128 * 1024 && markerPresent;
-  const parsingOk = parsed.ok === true && parsed.bad === false && typeof parsed.text === 'string' && parsed.text.trim().length > 0;
+  const parsingOk = parsed.version === info.version && parsed.toolCalls.every(n => launch.READ_TOOLS.includes(n)) && parsed.ok === true && parsed.bad === false && typeof parsed.text === 'string' && parsed.text.trim().length > 0;
   log('delivery: ' + (deliveryOk ? 'ПОДТВЕРЖДЕНО' : 'нет') + ' (exit=' + code + ', метка=' + markerPresent + '); parsing: ' + (parsingOk ? 'ПОДТВЕРЖДЕНО' : 'нет'));
 
   // detection — snapshot/diff на своей копии материала (правку вносит сценарий, не Kimi).
@@ -93,21 +132,25 @@ async function probe(opts = {}, deps = {}) {
   const detectionOk = cleanDiff.length === 0 && dirtyDiff.length > 0 && detectsEdit;
   log('detection: ' + (detectionOk ? 'ПОДТВЕРЖДЕНО' : 'нет'));
 
-  const result = { info, delivery: deliveryOk, parsing: parsingOk, detection: detectionOk, nonces, inputBytes, exitCode: code, timedOut, workRoot: work };
-  // Запись штатной функцией — ТОЛЬКО при трёх подтверждённых; иначе ничего не записываем.
-  if (!(deliveryOk && parsingOk && detectionOk)) { result.recorded = false; return result; }
-  result.record = launch.recordCompatibility({ ...info, delivery: true, parsing: true, detection: true,
-    evidence: { delivery: nonces.delivery, parsing: nonces.parsing, detection: nonces.detection } });
+  nonces.mcp = deliveryOk && parsingOk && detectionOk ? await checkMcp({ launch, spawn, bin, prefixArgs, dir,
+    jobId: jobId + 'mcp', version: info.version, timeoutMs: deps.timeoutMs ?? 300000 }) : null;
+  log('MCP: ' + (nonces.mcp ? 'ПОДТВЕРЖДЕНО' : 'нет'));
+  const result = { info, mcp: !!nonces.mcp, delivery: deliveryOk, parsing: parsingOk, detection: detectionOk, nonces, inputBytes, exitCode: code, timedOut, workRoot: work };
+  // Запись штатной функцией — ТОЛЬКО при четырёх подтверждённых; иначе ничего не записываем.
+  if (!nonces.mcp) { result.recorded = false; return result; }
+  result.record = launch.recordCompatibility({ ...info, mcp: true, delivery: true, parsing: true, detection: true,
+    evidence: { mcp: nonces.mcp, delivery: nonces.delivery, parsing: nonces.parsing, detection: nonces.detection } });
   result.recorded = true;
   return result;
 }
 
 module.exports = { probe, runChild, assertAllowed };
 
-if (require.main === module) {
+if (require.main === module && process.argv[2] === '--status-server') statusServer().catch(() => { process.exitCode = 1; });
+else if (require.main === module) {
   probe({ log: console.log }).then(r => {
-    console.log(r.recorded ? 'Записано: совместимость Kimi подтверждена (три проверки).'
-      : 'Не записано: подтверждены не все проверки (delivery=' + r.delivery + ', parsing=' + r.parsing + ', detection=' + r.detection + ').');
+    console.log(r.recorded ? 'Записано: совместимость Kimi подтверждена (четыре проверки).'
+      : 'Не записано: подтверждены не все проверки (delivery=' + r.delivery + ', parsing=' + r.parsing + ', detection=' + r.detection + ', MCP=' + r.mcp + ').');
     process.exit(r.recorded ? 0 : 2);
   }).catch(e => { console.error(e.message); process.exit(2); });
 }

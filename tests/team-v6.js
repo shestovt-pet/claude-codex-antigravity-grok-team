@@ -14,11 +14,13 @@ const rules = require('../common/client-rules'), ops = require('../common/deploy
 const files = ['codex', 'antigravity'].map(who => path.join(RUN, who, 'AGENTS.md'));
 process.env.MOST_CODEX_RULES = files[0]; process.env.MOST_AGY_RULES = files[1];
 function resetRules() { files.forEach((f, i) => write(f, fs.readFileSync(path.join(__dirname, 'fixtures/trio-v5', ['codex', 'antigravity'][i] + '-AGENTS.md')))); }
-function checklist() {
+function checklist(stateDir = process.env.MOST_STATE_DIR) {
+  const members = require('../common/members-store').create(stateDir).read().members
+    .filter(m => m.state === 'active');
   files.forEach((f, i) => {
     const s = fs.readFileSync(f, 'utf8');
     // Правила доставляются с корнем установки (team-v11 Р1): здесь корень — папка прогона.
-    for (const text of ['Claude — дирижёр', 'Codex — критик логики и код', 'Antigravity — автор литературного текста', 'Claude — веб-поиск, источники и термины', ...require('../common/members').active().map(m => m.title + ': ' + m.specialization), 'Помощники из team_status участвуют в обсуждении замысла и итоговом ревью', 'Рутину делают сервер и скрипты', 'Обязательные проверяющие — голосующие помощники из team_status', 'решение принимает Claude', ...['C:\\most\\AGENTS.md', 'C:\\most\\rules\\common.md', 'C:\\most\\lessons.md'].map(t => require('../common/paths').withRoot(t, process.env.MOST_REPO_ROOT)), '[блокирующее]/[улучшение]', '[разовое]/[системное]', 'последняя строка — «ПРИНЯТО» или «НЕ ПРИНЯТО: N блокирующих»', 'только с доказательством', i ? 'Чат Antigravity — полный набор дирижёра' : 'Чат Codex — полный набор дирижёра']) assert(s.includes(text), text);
+    for (const text of ['Claude — дирижёр', 'Codex — критик логики и код', 'Antigravity — автор литературного текста', 'Claude — веб-поиск, источники и термины', ...members.map(m => m.title + ': ' + m.specialization), 'Помощники из team_status участвуют в обсуждении замысла и итоговом ревью', 'Рутину делают сервер и скрипты', 'Обязательные проверяющие — голосующие помощники из team_status', 'решение принимает Claude', ...['C:\\most\\AGENTS.md', 'C:\\most\\rules\\common.md', 'C:\\most\\lessons.md'].map(t => require('../common/paths').withRoot(t, process.env.MOST_REPO_ROOT)), '[блокирующее]/[улучшение]', '[разовое]/[системное]', 'последняя строка — «ПРИНЯТО» или «НЕ ПРИНЯТО: N блокирующих»', 'только с доказательством', i ? 'Чат Antigravity — полный набор дирижёра' : 'Чат Codex — полный набор дирижёра']) assert(s.includes(text), text);
     for (const text of i ? ['на диск не пишет', 'команд, меняющих файлы, не запускает', 'Результат переносит сервер по решению Claude'] : ['отдельного пользователя Windows без сети', '`.git` только для чтения', 'Удаления запрещены', 'перечисляй в отчёте']) assert(s.includes(text), text);
   });
 }

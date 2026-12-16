@@ -53,7 +53,7 @@ function serverHarness(who) {
   const Module = require('module'), file = path.join(base, 'servers', who, 'index.js');
   const m = new Module(file, module); m.filename = file; m.paths = Module._nodeModulePaths(path.dirname(file));
   // Якорь по началу строки (team-v62 добавил вложенный `  (async () => {` внутрь бутстрапа — без `\n` срез резал его посередине).
-  const source = fs.readFileSync(file, 'utf8'), end = source.lastIndexOf('\n(async () => {');
+  const source = fs.readFileSync(file, 'utf8'), end = Math.max(source.lastIndexOf('\n(async () => {'), source.lastIndexOf('\nasync function start() {'));
   assert(end > 0);
   m._compile(source.slice(0, end) + '\nexecute = async (j, l) => { if (l) await l.release(); };\nmodule.exports = { send, list, load };', file);
   return m.exports;

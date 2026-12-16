@@ -25,6 +25,7 @@ const provenance = require('../../common/provenance');
 const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const { StdioServerTransport } = require("@modelcontextprotocol/sdk/server/stdio.js");
 const { z } = require("zod");
+const reroute = require("../../common/reroute");
 const { spawn, execSync, execFile } = require("child_process");
 const fs = require("fs");
 const os = require("os");
@@ -35,7 +36,7 @@ const path = require("path");
 const crypto = require("crypto");
 
 const access = require('../../common/access');
-const VERSION = "0.5.9";
+const VERSION = require('../../package.json').version;
 const isWindows = process.platform === "win32";
 const isLinux = process.platform === "linux";
 
@@ -360,6 +361,7 @@ function metaPath(id) { return path.join(jobDir(id), "meta.json"); }
 function cancelPath(id) { return path.join(jobDir(id), "cancel"); }
 let testFailSaveDone = process.env.MOST_TEST_FAIL_SAVE_DONE === "1"; // только для автотестов: один сбой сохранения «готово»
 function saveJob(job) {
+  reroute.tag(job);
   job.provenance = provenance.forJob(job, 'antigravity');
   if (job.status === 'cancelled' || job.stopUnconfirmed) job.cancellation = { parent_stop: job.stopUnconfirmed ? 'stop_unconfirmed' : 'unknown', parent_local_status: job.status, delegated_stop: 'unknown' };
   if (testFailSaveDone && job.status === "done") { testFailSaveDone = false; throw new Error("тестовый сбой сохранения карточки"); }
@@ -368,10 +370,16 @@ function saveJob(job) {
 // Результат уже зафиксирован (result.txt + meta.json совпадают)? Тогда задание — готово.
 // install-gate-simple: штатная проверка зафиксированного результата — общая с уборкой мёртвых поручений (common/agy-recover).
 function committedMeta(id) { return require("../../common/agy-recover").committedMeta(jobDir(id)); }
-function loadJob(id) {
+function loadJob(id, retryMissingBundle = false) {
   const p = cardPath(id);
-  if (!fs.existsSync(p)) return null;
-  try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch (e) { return { id, corrupt: true, error: errText(e) }; }
+  if (!retryMissingBundle && !fs.existsSync(p)) return null;
+  try {
+    if (retryMissingBundle) return require("../../common/cards").readCard(p, { retryMissingBundle, retryTransient: false });
+    return JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch (e) {
+    if (retryMissingBundle && e.code === 'ENOENT') return null;
+    return { id, corrupt: true, error: errText(e) };
+  }
 }
 function listJobs() {
   const out = [];
@@ -434,7 +442,7 @@ function readResult(job) {
 }
 // Незнакомое или повреждённое состояние сохраняем: завершение не доказано.
 function isFinalJob(job) {
-  return job && !job.corrupt && ['done', 'applied', 'failed', 'cancelled', 'lost'].includes(job.status);
+  return job && !job.corrupt && ['done', 'applied', 'failed', 'cancelled', 'lost', 'rerouted'].includes(job.status);
 }
 function pruneOld() {
   const cutoff = Date.now() - KEEP_JOBS_DAYS * 24 * 3600 * 1000;
@@ -445,7 +453,7 @@ function pruneOld() {
         const c = path.join(p, "card.json");
         const st = fs.statSync(fs.existsSync(c) ? c : p);
         const j = loadJob(d);
-        if (st.mtimeMs < cutoff && (!j || isFinalJob(j))) keepRm(p, { recursive: true, force: true });
+        if (st.mtimeMs < cutoff && (!j || isFinalJob(j) && !j.routeId)) keepRm(p, { recursive: true, force: true });
       } catch (e) {}
     }
   } catch (e) {}
@@ -845,7 +853,7 @@ function runAgy(args, jobId, onSpawn, cwd, stdin) {
     const outChunks = [], errChunks = [];
     let done = false, proc = null, timedOut = false, inputError = null;
     const entry = { proc: null, stopping: false, reason: null, unconfirmed: false };
-    const finish = (exitCode, errTextMsg) => {
+    const finish = (exitCode, errTextMsg, launchError = false, signal) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
@@ -858,7 +866,7 @@ function runAgy(args, jobId, onSpawn, cwd, stdin) {
       const stderr = stripAnsi(Buffer.concat(errChunks).toString("utf8"));
       const parsed = stdin != null ? agyInput.parseResults(raw) : parseAgyJson(raw);
       const obj = parsed.obj;
-      const base = { stderr, diagnostics: parsed.diagnostics || [], exitCode, error: errTextMsg || inputError || (stdin != null && !obj ? 'Не получено завершающее событие result.' : null), cancelled: entry.reason === 'отмена' || entry.reason === 'родитель завершился', timedOut, jsonCandidates: parsed.candidates, provenanceObservation: provenance.agyObservation(raw, obj) };
+      const base = { stderr, launchError, signal, diagnostics: parsed.diagnostics || [], exitCode, error: errTextMsg || inputError || (stdin != null && !obj ? 'Не получено завершающее событие result.' : null), cancelled: entry.reason === 'отмена' || entry.reason === 'родитель завершился', timedOut, jsonCandidates: parsed.candidates, provenanceObservation: provenance.agyObservation(raw, obj) };
       if (obj) {
         const denied = parsed.denied?.length ? parsed.denied : obj.denied_actions || obj.deniedActions || null;
         resolve(Object.assign(base, {
@@ -888,14 +896,14 @@ function runAgy(args, jobId, onSpawn, cwd, stdin) {
       if (onSpawn) onSpawn(proc.pid);
       proc.stdout.on("data", (d) => outChunks.push(Buffer.from(d)));
       proc.stderr.on("data", (d) => errChunks.push(Buffer.from(d)));
-      proc.on("error", (e) => finish(1, "не удалось запустить agy: " + errText(e)));
-      proc.on("close", (code) => finish(code == null ? 1 : code));
+      proc.on("error", (e) => finish(1, "не удалось запустить agy: " + errText(e), true));
+      proc.on("close", (code, signal) => finish(code == null ? 1 : code, null, false, signal));
       if (stdin != null) {
         proc.stdin.on('error', e => { inputError = 'Ошибка передачи поручения: ' + e.message; });
         proc.stdin.end(stdin, 'utf8');
       }
     } catch (e) {
-      finish(1, "не удалось запустить agy: " + errText(e));
+      finish(1, "не удалось запустить agy: " + errText(e), true);
     }
   });
 }
@@ -941,6 +949,12 @@ function turnUsage(card, res) {
   for (const [k, v] of Object.entries(res.usage)) if (Number.isFinite(v) && Number.isFinite(prev[k]) && v >= prev[k]) d[k] = v - prev[k];
   return Object.keys(d).length ? d : null;
 }
+function unavailableReason(job) {
+  if (job.argonRequired) return 'модель текста недоступна';
+  return 'модель для заданного уровня недоступна: ' + job.requestedModel +
+    (job.modelFallback ? ' (запасная ' + job.modelFallback + ' также недоступна)' : '');
+}
+
 async function runJob(job, args, inputDir, papkaCanon, genLock) {
   ACTIVE.add(job.id);
   try {
@@ -948,13 +962,19 @@ async function runJob(job, args, inputDir, papkaCanon, genLock) {
       let selection = await resolveModel(job.requestedModel);
       // team-v59 ч4: модель, выбранную мостом (не названную вызывающим), которой нет в списке аккаунта, не роняем —
       // откат на модель по умолчанию приложения (для чата-гостя выбор резолвится здесь, при запуске).
-      if (selection.error && job.modelByBridge) selection = await resolveModel(null);
-      if (selection.error) throw Error(selection.error);
+      if (selection.error && job.modelByBridge && job.modelFallback) {
+        selection = await resolveModel(job.modelFallback);
+        if (!selection.error) job.modelChoiceLine += ' (' + job.requestedModel + ' недоступна в аккаунте — выбрана ' + selection.id + ')';
+      }
+      if (selection.error && job.modelByBridge && !job.argonRequired && !job.levelRequired) selection = await resolveModel(null);
+      if (selection.error) throw Object.assign(Error(selection.error), { routeLaunch: job.argonRequired || job.levelRequired });
       args = args.filter((v, i) => v !== '--model' && args[i - 1] !== '--model');
       if (selection.id) args.push('--model', selection.id);
       Object.assign(job, modelFields(selection), { modelSelectionPending: false });
       job.retry.args = args;
-      await updateJob(job.id, c => { Object.assign(c, modelFields(selection), { modelSelectionPending: false }); c.retry.args = args; });
+      await updateJob(job.id, c => { Object.assign(c, modelFields(selection), { modelSelectionPending: false, modelChoiceLine: job.modelChoiceLine });
+        c.provenance = provenance.forJob({ ...c, provenance: undefined }, 'antigravity');
+        c.retry.args = args; });
     }
     // cache-622 (Б3, взгляд Kimi): продолжение разговора (--conversation) не меняет модель — ни при отложенном выборе модели
     // (очередь гостя), ни при повторе по квоте/сбою. Если модель запуска разошлась с моделью разговора, задание не
@@ -970,7 +990,11 @@ async function runJob(job, args, inputDir, papkaCanon, genLock) {
       }
     }
     const run = async () => {
+      const metadata = require('../../common/agy-response-model');
+      const mark = metadata.before(args.includes('--conversation') ? job.conversationId : null);
       const result = await runAgy(args, job.id, pid => { updateJob(job.id, c => { c.agyPid = pid; c.agyStartedAt = nowIso(); }).catch(() => {}); }, job.papka, job.retry?.stdin);
+      if (result.conversationId && result.exitCode === 0 && !result.cancelled && !result.timedOut)
+        result.responseModel = metadata.after(result.conversationId, mark, undefined, result.output);
       await updateJob(job.id, c => { provenance.observe(c, 'antigravity', result.provenanceObservation); });
       return result;
     };
@@ -1047,6 +1071,10 @@ async function runJob(job, args, inputDir, papkaCanon, genLock) {
       if (cur.status !== "running") { committed = cur.status; return false; } // например, помечено вручную
       const finishedAt = nowIso();
       cur.finishedAt = finishedAt;
+      const routeFailure = require('../../common/route-failure');
+      if (!limit && !res.cancelled && !res.timedOut && (res.error || res.agyError || res.exitCode !== 0))
+        routeFailure.record(cur, res.launchError ? routeFailure.make('launch') : routeFailure.provider(res.agyError || res.stderr) ||
+          (routeFailure.execDead(res.exitCode, res.signal) ? routeFailure.make('exec_dead') : null));
       cur.durationSec = Math.round((Date.parse(finishedAt) - Date.parse(cur.startedAt)) / 1000);
       // cache-622 (М2): у продолженного разговора result.usage — накопленный итог всех ходов; берём расход этого хода.
       // cache-622 (У1): без пошагового usage — разность накопленных итогов (этого и исходного хода), иначе неизвестно.
@@ -1079,9 +1107,15 @@ async function runJob(job, args, inputDir, papkaCanon, genLock) {
       }
       // 1) свой результат задания; 2) meta для восстановления; 3) карточка «готово»
       const text = check.text, hash = sha(text);
+      if (res.responseModel) {
+        cur.observedModels = res.responseModel.observedModels;
+        cur.modelConfirmed = false;
+        cur.reportedModel = null;
+        provenance.report(cur, 'antigravity', res.responseModel.model, res.responseModel.field);
+      }
       try {
         replaceFileAtomicSync(resultPath(job.id), text);
-        replaceFileAtomicSync(metaPath(job.id), JSON.stringify({ hash, words: words(text), warnings: check.warnings, finishedAt, durationSec: cur.durationSec, usage: cur.usage, provenance: cur.provenance }));
+        replaceFileAtomicSync(metaPath(job.id), JSON.stringify({ hash, words: words(text), warnings: check.warnings, finishedAt, durationSec: cur.durationSec, usage: cur.usage, provenance: cur.provenance, modelEvidence: cur.modelEvidence, observedModels: cur.observedModels }));
       } catch (e) {
         Object.assign(cur, { status: "failed", draftStatus: "not_attempted" });
         cur.problems.push("не удалось сохранить результат задания: " + errText(e));
@@ -1116,9 +1150,10 @@ async function runJob(job, args, inputDir, papkaCanon, genLock) {
         if (meta) {
           // результат уже зафиксирован — не превращаем его в «ошибку»
           Object.assign(c, { status: "done", resultHash: meta.hash, words: meta.words, warnings: meta.warnings || [], problems: [], finishedAt: meta.finishedAt,
-            durationSec: meta.durationSec, usage: meta.usage || null, provenance: meta.provenance || provenance.forJob(c, 'antigravity'), draftStatus: "not_attempted", recovered: "карточка не сохранилась с первого раза; результат восстановлен" });
+            durationSec: meta.durationSec, usage: meta.usage || null, provenance: meta.provenance || provenance.forJob(c, 'antigravity'), ...provenance.recoveredModel(meta), draftStatus: "not_attempted", recovered: "карточка не сохранилась с первого раза; результат восстановлен" });
         } else {
           Object.assign(c, { status: "failed", draftStatus: "not_attempted" });
+          if (e.routeLaunch) c.routeFailure = { kind: 'launch', reason: unavailableReason(job) };
           c.problems = (c.problems || []).concat(["сбой моста: " + errText(e)]);
         }
       });
@@ -1195,7 +1230,6 @@ function publicText(s) {
 const HANDLERS = {};
 function register(oldName, description, schema, fn) {
   HANDLERS[oldName] = fn;
-  if (!access.offered('antigravity', publicNames[oldName])) return;
   const inputSchema = {};
   for (const [key, val] of Object.entries(schema))
     inputSchema[argNames[key] || key] =
@@ -1205,6 +1239,7 @@ function register(oldName, description, schema, fn) {
   if (oldName === 'most_poruchit')
     Object.assign(inputSchema, {
       ...require('../../common/stage-schema').send,
+      reroute: z.boolean().optional(), change: z.string().optional(),
       text: z.string().optional().describe('Текст для проверки или опоры.'),
       stage: z.string().optional().describe('Этап работы.'),
       owner: z.string().optional().describe('Метка сеанса владельца работы.'),
@@ -1228,10 +1263,7 @@ function register(oldName, description, schema, fn) {
     most_perenesti: 'Перенести результат',
     most_otmenit: 'Отменить поручение',
   };
-  server.registerTool(
-    publicNames[oldName],
-    { title: titles[oldName], description: publicText(description), inputSchema: require('../../common/schema').compatible(inputSchema) },
-    async (args) =>
+  const run = reroute.declare('antigravity', publicNames[oldName], inputSchema, args =>
       context.run({ args }, async () => {
         // team-v62 (взгляд участников): обработчику нужно перенесённое состояние — дождёмся конца первичной миграции (с
         // пределом). initialize/tools/list сюда не попадают. По превышении — понятный текст с предложением повторить.
@@ -1280,6 +1312,8 @@ function register(oldName, description, schema, fn) {
         } catch (e) { return fail(errText(e)); }
       }),
   );
+  if (access.offered('antigravity', publicNames[oldName])) server.registerTool(publicNames[oldName],
+    { title: titles[oldName], description: publicText(description), inputSchema: require('../../common/schema').compatible(inputSchema) }, run);
 }
 const server = new McpServer({ name: 'antigravity', version: VERSION }, require('../../common/server-instructions').options('antigravity'));
 function reply(text) {
@@ -1297,7 +1331,8 @@ function reply(text) {
     content: [
       {
         type: 'text',
-        text: format('Antigravity', { ...job, status: ctx.failed ? 'failed' : job.status }, String(text) + (job.status === 'waiting_quota' && job.quotaAdvice ? '\n' + job.quotaAdvice : ''), next),
+        text: format('Antigravity', { ...job, status: ctx.failed ? 'failed' : job.status },
+          String(text) + (job.quotaAdvice && (job.status === 'waiting_quota' || job.routeFailure?.kind === 'quota') ? '\n' + job.quotaAdvice : ''), next),
       },
     ],
   };
@@ -1311,8 +1346,8 @@ function legacyNote(nomer) {
   return fs.existsSync(path.join(LEGACY_JOBS_DIR, String(nomer) + ".json"))
     ? " Это задание создано старой версией моста (0.1.x); новая версия его не переносит — повторите поручение." : "";
 }
-async function loadNorm(nomer) {
-  const j = loadJob(nomer);
+async function loadNorm(nomer, retryMissingBundle = false) {
+  const j = loadJob(nomer, retryMissingBundle);
   if (!j || j.corrupt) return j;
   return normalizeJob(j);
 }
@@ -1374,12 +1409,14 @@ register(
     stroki: z.string().optional().describe("Только вместе с file: какие строки отдать, например «10-40» или «12» (счёт с 1, включительно). Не указывай — весь файл."),
     opora: z.array(z.string()).optional().describe("Файлы только для справки (список полных путей)."),
     model: z.string().optional().describe("Модель: код или имя из antigravity_status, например gemini-3.1-pro-high. Не указывай — модель по умолчанию."),
+    effort: z.enum(['low', 'medium', 'high']).optional().describe('Уровень модели литературного текста (сейчас Neon — временная замена убранного Argon) без model. При указанной model уровень задан её именем.'),
     rezhim: z.enum(["pravka", "zamechaniya", "tekst"]).optional().describe("edit (по умолчанию при file), review (нужен file), text (по умолчанию без file)."),
   },
-  async ({ papka_proekta, poruchenie, fayl, stroki, opora, model, rezhim, files, level, request_id, materialText, materialFile, continue_id }) => {
+  async ({ papka_proekta, poruchenie, fayl, stroki, opora, model, effort, rezhim, files, level, request_id, materialText, materialFile, continue_id }) => {
     if (shuttingDown) return fail("мост останавливается");
     if (!access.guest()) { const gate = restartHold.admit(STATE_DIR, restartServer, { early: true }); if (!gate.ok) return restartRefusal(gate); }
-    if (!AGY) return fail("agy не найден.");
+    if (!AGY) return require('../../common/route-failure').attach(fail("agy не найден."),
+      require('../../common/route-failure').error('launch'));
     if (!instancePipeOk) return fail("канал экземпляра моста не открыт — задания не принимаются (см. журнал). Перезапусти Claude.");
     if (!poruchenie || !poruchenie.trim()) return fail("пустое поручение");
     rezhim = rezhim || (fayl ? "pravka" : "tekst");
@@ -1470,11 +1507,19 @@ register(
     // вшит в id модели. Выбор доходит до реального запуска (--model), а не остаётся моделью по умолчанию приложения: для
     // чата-гостя он сохраняется в requestedModel и resolveModel подхватывает его при старте (modelSelectionPending).
     const mc = require('../../common/model-choice');
-    const agyRole = context.getStore()?.args?.role;
-    const modelNamed = model !== undefined && model !== null;
-    const modelChoice = mc.choose('antigravity', { task: classifyMaterial ? poruchenie + '\n\n' + classifyMaterial : poruchenie, rezhim, fayl, opora, role: agyRole, level }); // класс — по поручению вместе с материалом, как прежде
-    if (!modelNamed) model = priorConv ? priorConv.modelId : modelChoice.model;
-    let modelChoiceLine = priorConv && !modelNamed ? 'модель и уровень: ' + priorConv.modelId + ' — продолжение разговора ' + priorConv.id : mc.line('antigravity', modelChoice, modelNamed, model);
+    const request = context.getStore().args;
+    const stage = require('../../common/stage-gate').routeStage(request);
+    const changeReview = require('../../common/change-review').resolve(request, STATE_DIR, 'Antigravity');
+    const modelChoice = mc.choose('antigravity', { ...request, task: classifyMaterial ? poruchenie + '\n\n' + classifyMaterial : poruchenie,
+      text: classifyMaterial, rezhim, fayl, opora, model, effort, stageLevel: stage?.stage.level, changeReview });
+    const modelNamed = modelChoice.named;
+    if (modelNamed && !model) {
+      if (modelChoice.class !== 'text') return fail('Отдельный effort у Antigravity доступен для литературного текста. У других моделей уровень задаётся именем модели.');
+      model = modelChoice.model;
+    }
+    const inheritModel = priorConv && !modelNamed && !modelChoice.byLevel && !modelChoice.ignoredLevel;
+    if (!modelNamed) model = inheritModel ? priorConv.modelId : modelChoice.model;
+    let modelChoiceLine = inheritModel ? 'модель и уровень: ' + priorConv.modelId + ' — продолжение разговора ' + priorConv.id : mc.line('antigravity', modelChoice, modelNamed, model);
 
     let m = access.guest() ? { id: model || null } : await resolveModel(model);
     // team-v63 (п.б): выбранной мостом модели ревью кода (neon-low) нет в списке аккаунта — откат на прежний выбор
@@ -1485,7 +1530,10 @@ register(
     }
     // team-v59 ч4: модель, выбранную мостом, которой нет в списке аккаунта, не роняем — откат на модель по умолчанию
     // приложения (слово вызывающего так не теряется: при названной модели ошибка остаётся отказом, как прежде).
-    if (m.error && !modelNamed) { model = null; m = access.guest() ? { id: null } : await resolveModel(null); modelChoiceLine += ' (модель моста недоступна в аккаунте — модель по умолчанию приложения)'; }
+    if (m.error && !modelNamed && !modelChoice.byLevel && !modelChoice.ignoredLevel && modelChoice.class !== 'text') { model = null; m = access.guest() ? { id: null } : await resolveModel(null); modelChoiceLine += ' (модель моста недоступна в аккаунте — модель по умолчанию приложения)'; }
+    // route-626: модели текста, выбранной мостом, нет в списке agy — повод переброски model_unavailable, а не конечный отказ.
+    if (m.error && (modelChoice.class === 'text' || modelChoice.byLevel || modelChoice.ignoredLevel) && !modelNamed) return require('../../common/route-failure').attach(
+      fail((modelChoice.class === 'text' ? 'модель текста ' : 'модель ') + model + ' недоступна: ' + m.error), require('../../common/route-failure').error('model_unavailable'));
     if (m.error) return fail(m.error);
     if (priorConv && (m.id || null) !== priorConv.modelId) return fail('продолжение не меняет модель: исходное поручение шло на ' + priorConv.modelId + ', запрошена ' + (m.id || 'модель по умолчанию приложения') + '. Начните новый сеанс без continue_id.');
 
@@ -1589,10 +1637,10 @@ register(
     if (dl.error) return fail(dl.error);
 
     const job = {
-      id, gateOrder: context.getStore()?.args.gateOrder, stageTitle: context.getStore()?.args.stageTitle, stageId: context.getStore()?.args.stageId, scopeTask: context.getStore()?.args.scopeTask, role: context.getStore()?.args.role, replaces: context.getStore()?.args.replaces, replacementEvidence: context.getStore()?.args.replacementEvidence, stage: context.getStore()?.args.stage, workName: context.getStore()?.args.work, workLabel: context.getStore()?.args.workLabel, workUnbound: context.getStore()?.args.workUnbound, textInput: !!context.getStore()?.textFile, retry: { args, inputDir, stdin, ...(STREAM_INPUT ? { refs: opList } : {}) }, version: VERSION, from: require('../../common/job-identity').memberId(access.client()) || access.client(), ...chainFields, status: access.guest() ? "queued" : "running", startedAt: nowIso(), rezhim,
+      id, changeReview, gateOrder: context.getStore()?.args.gateOrder, stageTitle: context.getStore()?.args.stageTitle, stageId: context.getStore()?.args.stageId, scopeTask: context.getStore()?.args.scopeTask, role: context.getStore()?.args.role, replaces: context.getStore()?.args.replaces, replacementEvidence: context.getStore()?.args.replacementEvidence, stage: context.getStore()?.args.stage, workName: context.getStore()?.args.work, workLabel: context.getStore()?.args.workLabel, workUnbound: context.getStore()?.args.workUnbound, textInput: !!context.getStore()?.textFile, retry: { args, inputDir, stdin, ...(STREAM_INPUT ? { refs: opList } : {}) }, version: VERSION, from: require('../../common/job-identity').memberId(access.client()) || access.client(), ...chainFields, status: access.guest() ? "queued" : "running", startedAt: nowIso(), rezhim,
       papka, papkaCanon, draftPath, ownerLabel: context.getStore()?.args?.owner,
       work: work ? { path: work.path, range: work.range, fileHash: work.fileHash, bom: work.bom, text: work.text } : null,
-      ...modelFields(m), modelSelectionPending: access.guest(), requestedModel: model || null, modelChoiceLine, modelByBridge: !modelNamed,
+      ...modelFields(m), modelSelectionPending: access.guest(), requestedModel: model || null, modelChoiceLine, argonRequired: modelChoice.class === 'text', modelByBridge: !modelNamed, modelFallback: modelChoice.fallback, levelRequired: !!(modelChoice.byLevel || modelChoice.ignoredLevel),
       fileMode, poruchenieFile, promptChars: prompt.length, markers,
       ...(priorConv ? { continuedFrom: priorConv.id, conversationId: priorConv.conversationId, conversationModel: priorConv.modelId } : {}),
       poruchenie, material: agyMaterial || undefined, task: context.getStore()?.args.scopeTask ?? poruchenie,
@@ -1677,12 +1725,12 @@ register(
   async ({ nomer, zhdat_sek, s_pravki, polno, s_simvola }) => {
     const wait = Math.max(0, Math.min(50, zhdat_sek == null ? 40 : zhdat_sek)) * 1000;
     const until = Date.now() + wait;
-    let job = await loadNorm(nomer);
+    let job = await loadNorm(nomer, true);
     if (!job) return fail("задания " + nomer + " нет." + legacyNote(nomer));
     if (job.corrupt) return fail("карточка задания повреждена: " + job.error);
     while ((job.status === "running" || job.status === "applying") && Date.now() < until) {
       await sleep(1000);
-      job = (await loadNorm(nomer)) || job;
+      job = (await loadNorm(nomer, true)) || job;
     }
     const sec = Math.round((Date.now() - Date.parse(job.startedAt)) / 1000);
     if (job.status === "running") {
@@ -2139,8 +2187,10 @@ async function resumeQueue() {
   }
 }
 // ---------- запуск ----------
-(async () => {
+let embedded;
+async function start() {
   restartServer = access.guest() ? null : restartHold.serverAsync(STATE_DIR, 'antigravity');
+  reroute.bind('antigravity', restartServer);
   process.stdin.on('end', () => { if (restartServer) restartServer.closed = true; });
   process.stdin.on('close', () => { if (restartServer) restartServer.closed = true; });
   rotateJournal();
@@ -2152,7 +2202,7 @@ async function resumeQueue() {
   if (ip.ok) { instanceServer = ip.srv; instancePipeOk = true; }
   else log("не удалось открыть канал экземпляра: " + ip.error);
   log("мост " + VERSION + " запущен; agy: " + (AGY ? AGY.shown : "не найден") + "; хранилище: " + STATE_DIR);
-  if (!access.guest() && AGY && process.env.MOST_PROBE_ONLY !== '1') {
+  if (!access.guest() && process.env.MOST_PROBE_ONLY !== '1') {
     loadModels().catch(() => {});
     // team-v62 (взгляд участников): интервальная сверка очереди перенесена в фоновую цепочку ПОСЛЕ миграции (ниже), не сюда.
     // Прежде этот setInterval регистрировался ДО server.connect и срабатывал каждые 30 с независимо от миграции — поздний
@@ -2176,7 +2226,7 @@ async function resumeQueue() {
   // Первая сверка очереди ждёт миграцию (барьер сохранён).
   (async () => {
     await require('../../common/state-migration').start(require('../../common/paths'));
-    if (!access.guest() && AGY && process.env.MOST_PROBE_ONLY !== '1') {
+    if (!access.guest() && process.env.MOST_PROBE_ONLY !== '1') {
       // Очередь стартует только после миграции (барьер сохранён): и первый проход, и периодический интервал.
       resumeQueue().catch((e) => log(errText(e)));
       setInterval(
@@ -2185,4 +2235,13 @@ async function resumeQueue() {
       ).unref();
     }
   })().catch((e) => log(errText(e)));
-})();
+}
+if (require.main === module) start().catch(e => { log(errText(e)); process.exitCode = 1; });
+module.exports = { start, routeInit: () => embedded ||= reroute.embeddedRestart('antigravity').then(value => {
+  restartServer = value;
+  instancePipeOk = true;
+  if (value) {
+    void resumeQueue().catch(e => log(errText(e)));
+    setInterval(() => resumeQueue().catch(e => log(errText(e))), Math.min(30000, Number(process.env.MOST_QUEUE_TICK_MS || 1000))).unref();
+  }
+}) };

@@ -93,6 +93,15 @@ function sources(w, s, jobs, ps, snapshot) {
     }
   }
   const notes = partial(w, s, jobs, ps, seen);
+  for (const j of jobs.filter(j => g().belongs(j, w, s) && j.partialHandoff && j.routeId)) {
+    const final = found.find(f => f.routeId === j.routeId);
+    if (!final) continue;
+    const f = j.partialHandoff, family = g().reviewerFamily(j);
+    if (!require('./paths').isInsideReal(f.file, w.folder) || sha(fs.readFileSync(f.file)) !== f.sha256)
+      throw Error('Частичный результат переброски изменён: ' + j.id);
+    const selected = g().named(g().task(final), ps);
+    for (const p of selected.length ? selected : ps) seen.add((p.part || '') + '/' + family);
+  }
   for (const p of ps) for (const f of p.families)
     if (f !== 'anthropic' && !seen.has((p.part || '') + '/' + f))
       throw Error('Автор без поручения «текст»: ' + (p.part || 'этап') + '/' + f);
@@ -244,16 +253,19 @@ async function evaluate(w, s, old, jobs, snapshot) {
   if (wantsAccept && !rows.length) throw Error('Принятие требует reviews — готовые поручения проверки.');
   if (rows.some(j => j.who !== 'fresh' && j.replaces)) throw Error('В версии 15 замена — только помощник с чистой памятью.');
   const dismissals = decisions(s, old, rows), missing = [], negatives = [], unfilled = [];
+  const routed = require('./reroute').unavailableReviewers(w, s, v);
   s.gate.availability = Object.keys(seats).flatMap(who => {
     const last = latestSent(linked.filter(j => j.who === who && j.role === 'проверка' && g().hasVersion(g().task(j), v)));
     if (!last) return [];
     if (last.status !== 'done') messages.push(who + ': ' + (require('./states')[last.status] || last.status) + ' · поручение ' + last.id);
     return [{ who, job_id: last.id, status: last.status }];
   });
+  s.gate.availability.push(...routed.values());
   s.gate.quorum = [];
   for (const p of ps) {
     const label = p.part || 'этап';
-    const candidates = [...new Set(Object.values(seats))].filter(f => !p.families.includes(f));
+    const candidates = [...new Set(Object.values(seats))].filter(f => !p.families.includes(f) &&
+      (!routed.has(f) || rows.some(j => j.family === f && covers(j, p, ps))));
     // v16 (team-v31, фаза B) — формула 3.2: min(2, |E|) разных внешних семей, кроме семей автора;
     // при авторе anthropic — всегда 2 (при |E|=1 этап ждёт). v15 — все допустимые семьи.
     const v16 = s.rules_version >= 16;

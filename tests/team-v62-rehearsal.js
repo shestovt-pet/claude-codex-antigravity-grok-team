@@ -19,7 +19,7 @@ if (process.argv.includes('--claude-server')) {
   cp.execFileSync = (file, args, options) => (isBin(file) && Array.isArray(args) && args.includes('--help'))
     ? '-p --tools --strict-mcp-config --mcp-config --permission-mode --output-format --allowedTools --no-session-persistence --setting-sources --settings\n'
     : realExec(file, args, options);
-  require('../servers/claude/index'); // сервер стартует сам при загрузке модуля (верхнеуровневый IIFE)
+  require('../servers/claude/index').start().catch(e => { console.error(e); process.exitCode = 1; });
   return;
 }
 

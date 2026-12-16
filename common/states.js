@@ -8,6 +8,7 @@ module.exports = Object.freeze({
   waiting_quota: 'ЖДЁТ КВОТУ',
   done: 'ОТВЕТ ПОЛУЧЕН',
   failed: 'НЕ УДАЛОСЬ',
+  rerouted: 'ПЕРЕБРОШЕНО',
   cancelling: 'ОТМЕНЯЕТСЯ',
   cancel_requested: 'ОТМЕНА ЗАПРОШЕНА',
   stop_confirmed: 'ОСТАНОВКА ПОДТВЕРЖДЕНА',

@@ -98,7 +98,7 @@ T('10 model-choice: ревью кода у Antigravity → review_code (neon-low
   assert.equal(mc.choose('antigravity', { poruchenie: 'замечания по тексту рассказа', rezhim: 'zamechaniya' }).model, 'gemini-4-hydrogen-low', 'ревью прозы → low');
   assert.equal(mc.choose('antigravity', { poruchenie: 'ревью замысла', rezhim: 'zamechaniya', level: 'высокий' }).model, 'gemini-4-hydrogen-high', 'высокий этап не-кода → hydrogen-high');
   // Прочие участники ревью кода не меняют: у codex остаётся astra/high.
-  assert.deepEqual(['model', 'effort'].map(k => mc.choose('codex', { task: 'проверь метод', role: 'проверка' })[k]), ['gpt-6.2-sol', 'high'], 'обычное ревью кода Codex');
+  assert.deepEqual(['model', 'effort'].map(k => mc.choose('codex', { task: 'проверь метод', role: 'проверка' })[k]), ['gpt-6.3-astra', 'high'], 'обычное ревью кода Codex');
   assert.equal(mc.codeReview({ fayl: 'x.py' }), true);
   assert.equal(mc.codeReview({ poruchenie: 'оцени рассказ' }), false);
 });
@@ -286,39 +286,36 @@ const KT = (n, f) => kimiTests.push([n, f]);
 KT('1 (интеграция) слово «quota» в ТЕКСТЕ ответа + обычный сбой → failed, не waiting_quota', async () => {
   const h = require('./fake-kimi'); const f = h.setup(); f.active(); f.probe();
   const c = await h.client(f);
-  const send = async task => { const before = new Set(h.cards(f).map(j => j.id)); const r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task, role: 'проверка' } });
+  const send = async task => { const before = new Set(h.cards(f).map(j => j.id)); const r = await c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task, role: 'проверка' } });
     assert(!r.isError, h.text(r)); const j = h.cards(f).find(j => !before.has(j.id)); return h.wait(f, j.id); };
   try {
     const j = await send('FAKE:text-quota');
     assert.equal(j.status, 'failed', 'текст со словом quota при обычном сбое — failed: ' + JSON.stringify(j.status));
     assert.notEqual(j.retryKind, 'quota', 'квотой не помечено');
-    // Контроль: провайдерский stderr «usage limit» → waiting_quota (как и было).
+    // Контроль: провайдерский stderr «usage limit» → отметка квоты.
     const q = await send('FAKE:quota');
-    assert.equal(q.status, 'waiting_quota', 'провайдерский признак → waiting_quota');
+    assert.equal(q.status, 'failed'); assert.equal(q.routeFailure.kind, 'quota');
   } finally { try { await c.close(); } catch {} try { fs.rmSync(f.root, { recursive: true, force: true }); } catch {} }
 });
-KT('3 (интеграция) Kimi waiting_quota: доказательство на окно; после окна — failed, без автопродолжения', async () => {
+KT('3 (интеграция) Kimi: квота завершает карточку сразу, затем блокирует новые попытки до сброса', async () => {
   const h = require('./fake-kimi'); const f = h.setup(); f.active(); f.probe();
   const c = await h.client(f);
   try {
-    let before = new Set(h.cards(f).map(j => j.id));
-    let r = await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:quota', role: 'проверка' } });
-    assert(!r.isError, h.text(r)); const id = h.cards(f).find(j => !before.has(j.id)).id;
+    const make = task => c.callTool({ name: 'kimi_send', arguments: { reroute: false, folder: f.folder, task, role: 'проверка' } });
+    const before = new Set(h.cards(f).map(j => j.id));
+    const r = await make('FAKE:quota');
+    assert(!r.isError, h.text(r));
+    const id = h.cards(f).find(j => !before.has(j.id)).id;
     const j = await h.wait(f, id);
-    assert.equal(j.status, 'waiting_quota'); assert.equal(j.retryKind, 'quota');
-    assert.ok(Number.isFinite(Date.parse(j.lastQuotaAt)) && Date.parse(j.nextAttemptAt) > Date.now(), 'доказательство действует до конца окна (nextAttemptAt в будущем)');
-    assert.equal(require('../common/team-seats').PENDING.includes('waiting_quota'), true, 'статус квоты учитывается как доказательство недоступности');
-    // Истекло окно → очередь переводит в failed с ясной просьбой повторить (а не «ждёт автопродолжения»).
+    assert.equal(j.status, 'failed'); assert.equal(j.retryKind, 'quota');
+    assert.ok(Number.isFinite(Date.parse(j.lastQuotaAt)));
+    assert.equal(j.nextAttemptAt, null);
+    const unavailable = await make('FAKE:success');
+    assert(unavailable.isError); assert.match(h.text(unavailable), /^никто не доступен: kimi — лимит исчерпан$/);
     const file = path.join(f.state, 'kimi-jobs', id, 'card.json');
-    const card = JSON.parse(fs.readFileSync(file, 'utf8')); card.nextAttemptAt = new Date(Date.now() - 1000).toISOString();
-    fs.writeFileSync(file, JSON.stringify(card, null, 2));
-    // Любая новая отправка прогоняет очередь — она и подхватит истёкший waiting_quota.
-    // team-v63 (п.5): force — отправка через действующую waiting_quota (иначе мост её не запустит и очередь не прогонит).
-    await c.callTool({ name: 'kimi_send', arguments: { folder: f.folder, task: 'FAKE:fail-code', role: 'проверка', force: true } });
-    const end = Date.now() + 10000; let after;
-    do { after = JSON.parse(fs.readFileSync(file, 'utf8')); if (after.status === 'failed') break; await new Promise(r => setTimeout(r, 100)); } while (Date.now() < end);
-    assert.equal(after.status, 'failed', 'после окна карточка стала failed (без ложного автопродолжения)');
-    assert.ok(/Окно закончилось|повторите/i.test(after.error || ''), 'в ответе — ясный ручной повтор: ' + after.error);
+    fs.writeFileSync(file, JSON.stringify({ ...j, lastQuotaAt: new Date(Date.now() - 11 * 60000).toISOString() }));
+    const resumed = await make('FAKE:success'); assert(!resumed.isError, h.text(resumed));
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).status, 'failed');
   } finally { try { await c.close(); } catch {} try { fs.rmSync(f.root, { recursive: true, force: true }); } catch {} }
 });
 
